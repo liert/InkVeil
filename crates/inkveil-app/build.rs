@@ -20,12 +20,18 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let rc_path = out_dir.join("inkveil.rc");
 
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let ver_major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_string());
+    let ver_minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "1".to_string());
+    let ver_patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".to_string());
+    let ver_commas = format!("{ver_major},{ver_minor},{ver_patch},0");
+
     let rc_content = format!(
         r#"1 ICON "{icon_path_rc}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {ver_commas}
+PRODUCTVERSION {ver_commas}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -38,11 +44,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "InkVeil Contributors"
             VALUE "FileDescription", "InkVeil - Encrypted In-Memory Markdown Viewer"
-            VALUE "FileVersion", "0.1.0"
+            VALUE "FileVersion", "{pkg_version}"
             VALUE "InternalName", "inkveil"
             VALUE "OriginalFilename", "inkveil.exe"
             VALUE "ProductName", "InkVeil"
-            VALUE "ProductVersion", "0.1.0"
+            VALUE "ProductVersion", "{pkg_version}"
         END
     END
     BLOCK "VarFileInfo"

@@ -1,5 +1,6 @@
 use crate::error::{InkVeilError, Result};
-use crate::low_entropy::{decode_low_entropy, derive_header_mask};
+use crate::low_entropy::{decode_low_entropy_with_lang, derive_header_mask};
+use crate::wordlists::EncodingLanguage;
 
 /// Default file extension for InkVeil encrypted files.
 pub const FILE_EXTENSION: &str = "inkveil";
@@ -117,6 +118,8 @@ impl KdfParams {
 pub struct ContainerHeader {
     pub version: u8,
     pub format: ContainerFormat,
+    /// Detected low-entropy encoding language (`Some(...)` for v2, `None` for v1 binary).
+    pub language: Option<EncodingLanguage>,
     pub kdf: KdfParams,
     pub salt: [u8; SALT_LEN],
     pub nonce: [u8; NONCE_LEN],
@@ -182,8 +185,8 @@ pub(crate) fn parse_container(data: &[u8]) -> Result<ParsedContainer> {
     if data.len() >= MAGIC.len() && &data[0..8] == MAGIC {
         parse_v1_binary(data)
     } else {
-        let raw = decode_low_entropy(data)?;
-        parse_v2_raw(&raw)
+        let (raw, lang) = decode_low_entropy_with_lang(data)?;
+        parse_v2_raw(&raw, lang)
     }
 }
 
@@ -212,6 +215,7 @@ fn parse_v1_binary(data: &[u8]) -> Result<ParsedContainer> {
         header: ContainerHeader {
             version,
             format: ContainerFormat::BinaryV1,
+            language: None,
             kdf,
             salt,
             nonce,
@@ -221,7 +225,7 @@ fn parse_v1_binary(data: &[u8]) -> Result<ParsedContainer> {
     })
 }
 
-fn parse_v2_raw(raw: &[u8]) -> Result<ParsedContainer> {
+fn parse_v2_raw(raw: &[u8], language: EncodingLanguage) -> Result<ParsedContainer> {
     if raw.len() < HEADER_V2_LEN + TAG_LEN {
         return Err(InkVeilError::CorruptedContainer);
     }
@@ -259,6 +263,7 @@ fn parse_v2_raw(raw: &[u8]) -> Result<ParsedContainer> {
         header: ContainerHeader {
             version,
             format: ContainerFormat::LowEntropyV2,
+            language: Some(language),
             kdf,
             salt,
             nonce,

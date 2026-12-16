@@ -15,8 +15,9 @@ use crate::format::{
     ContainerFormat, ContainerHeader, FORMAT_VERSION_V1, FORMAT_VERSION_V2, FileInspection,
     HEADER_V1_LEN, HEADER_V2_LEN, KdfParams, NONCE_LEN, SALT_LEN, parse_container,
 };
-use crate::low_entropy::{encode_low_entropy, shannon_entropy};
+use crate::low_entropy::{encode_low_entropy_lang, shannon_entropy};
 use crate::memlock::LockedSecret;
+use crate::wordlists::EncodingLanguage;
 
 pub const KEY_LEN: usize = 32;
 
@@ -35,14 +36,16 @@ pub struct SessionKey {
     salt: [u8; SALT_LEN],
     kdf: KdfParams,
     format: ContainerFormat,
+    language: EncodingLanguage,
 }
 
 impl SessionKey {
-    /// Derive a new `SessionKey` with a freshly generated random salt and container format.
-    pub fn derive_fresh_with_format(
+    /// Derive a new `SessionKey` with explicit container format and low-entropy encoding language.
+    pub fn derive_fresh_with_options(
         password: &str,
         kdf: KdfParams,
         format: ContainerFormat,
+        language: EncodingLanguage,
     ) -> Result<Self> {
         if password.is_empty() {
             return Err(InkVeilError::EmptyPassword);
@@ -55,7 +58,17 @@ impl SessionKey {
             salt,
             kdf,
             format,
+            language,
         })
+    }
+
+    /// Derive a new `SessionKey` with a freshly generated random salt and container format.
+    pub fn derive_fresh_with_format(
+        password: &str,
+        kdf: KdfParams,
+        format: ContainerFormat,
+    ) -> Result<Self> {
+        Self::derive_fresh_with_options(password, kdf, format, EncodingLanguage::default())
     }
 
     /// Derive a new `SessionKey` using the default low-entropy v2 container format.
@@ -63,7 +76,7 @@ impl SessionKey {
         Self::derive_fresh_with_format(password, kdf, ContainerFormat::default())
     }
 
-    /// Derive a `SessionKey` using an existing container header's salt, KDF parameters, and format.
+    /// Derive a `SessionKey` using an existing container header's salt, KDF parameters, format, and language.
     pub fn derive_for_header(password: &str, header: &ContainerHeader) -> Result<Self> {
         if password.is_empty() {
             return Err(InkVeilError::EmptyPassword);
@@ -74,6 +87,7 @@ impl SessionKey {
             salt: header.salt,
             kdf: header.kdf,
             format: header.format,
+            language: header.language.unwrap_or_default(),
         })
     }
 
@@ -94,6 +108,14 @@ impl SessionKey {
         self.format = format;
     }
 
+    pub fn language(&self) -> EncodingLanguage {
+        self.language
+    }
+
+    pub fn set_language(&mut self, language: EncodingLanguage) {
+        self.language = language;
+    }
+
     /// Explicitly wipe key material and salt from memory.
     pub fn wipe(&mut self) {
         self.key.wipe();
@@ -112,6 +134,7 @@ impl std::fmt::Debug for SessionKey {
         f.debug_struct("SessionKey")
             .field("memory_locked", &self.key.is_locked())
             .field("format", &self.format)
+            .field("language", &self.language)
             .field("kdf", &self.kdf)
             .finish()
     }
@@ -167,6 +190,7 @@ pub fn encrypt_document_with_session(
             let header = ContainerHeader {
                 version: FORMAT_VERSION_V1,
                 format: ContainerFormat::BinaryV1,
+                language: None,
                 kdf: session_key.kdf,
                 salt: session_key.salt,
                 nonce: nonce_bytes,
@@ -191,6 +215,7 @@ pub fn encrypt_document_with_session(
             let header = ContainerHeader {
                 version: FORMAT_VERSION_V2,
                 format: ContainerFormat::LowEntropyV2,
+                language: Some(session_key.language),
                 kdf: session_key.kdf,
                 salt: session_key.salt,
                 nonce: nonce_bytes,
@@ -210,10 +235,22 @@ pub fn encrypt_document_with_session(
             raw.extend_from_slice(&wire_header);
             raw.extend_from_slice(&ciphertext);
 
-            let encoded = encode_low_entropy(&raw);
+            let encoded = encode_low_entropy_lang(&raw, session_key.language);
             Ok(encoded.into_bytes())
         }
     }
+}
+
+/// Encrypt an [`InMemoryDocument`] with explicit container format and low-entropy encoding language.
+pub fn encrypt_document_with_options(
+    doc: &InMemoryDocument,
+    password: &str,
+    kdf: KdfParams,
+    format: ContainerFormat,
+    language: EncodingLanguage,
+) -> Result<Vec<u8>> {
+    let session_key = SessionKey::derive_fresh_with_options(password, kdf, format, language)?;
+    encrypt_document_with_session(doc, &session_key)
 }
 
 /// Encrypt an [`InMemoryDocument`] with an explicit container format entirely in memory.
@@ -223,8 +260,7 @@ pub fn encrypt_document_with_format(
     kdf: KdfParams,
     format: ContainerFormat,
 ) -> Result<Vec<u8>> {
-    let session_key = SessionKey::derive_fresh_with_format(password, kdf, format)?;
-    encrypt_document_with_session(doc, &session_key)
+    encrypt_document_with_options(doc, password, kdf, format, EncodingLanguage::default())
 }
 
 /// Encrypt an [`InMemoryDocument`] into raw container bytes using the default low-entropy v2 format.
@@ -349,6 +385,22 @@ pub fn save_encrypted_file_with_session(
 }
 
 /// Encrypt an [`InMemoryDocument`] with a fresh random salt & nonce from `password`
+/// using explicit [`ContainerFormat`] and [`EncodingLanguage`], atomically write ONLY ciphertext to disk,
+/// and return the new RAM-locked [`SessionKey`].
+pub fn rekey_and_save_file_with_options(
+    path: &Path,
+    doc: &InMemoryDocument,
+    new_password: &str,
+    kdf: KdfParams,
+    format: ContainerFormat,
+    language: EncodingLanguage,
+) -> Result<SessionKey> {
+    let session_key = SessionKey::derive_fresh_with_options(new_password, kdf, format, language)?;
+    save_encrypted_file_with_session(path, doc, &session_key)?;
+    Ok(session_key)
+}
+
+/// Encrypt an [`InMemoryDocument`] with a fresh random salt & nonce from `password`
 /// using an explicit [`ContainerFormat`], atomically write ONLY ciphertext to disk,
 /// and return the new RAM-locked [`SessionKey`].
 pub fn rekey_and_save_file_with_format(
@@ -358,9 +410,14 @@ pub fn rekey_and_save_file_with_format(
     kdf: KdfParams,
     format: ContainerFormat,
 ) -> Result<SessionKey> {
-    let session_key = SessionKey::derive_fresh_with_format(new_password, kdf, format)?;
-    save_encrypted_file_with_session(path, doc, &session_key)?;
-    Ok(session_key)
+    rekey_and_save_file_with_options(
+        path,
+        doc,
+        new_password,
+        kdf,
+        format,
+        EncodingLanguage::default(),
+    )
 }
 
 /// Encrypt an [`InMemoryDocument`] with the default low-entropy v2 format.
@@ -384,14 +441,15 @@ pub fn save_encrypted_file(
     Ok(())
 }
 
-/// Import a plaintext Markdown file from disk, encrypt it in memory with an explicit format,
+/// Import a plaintext Markdown file from disk, encrypt it in memory with explicit format & language,
 /// and save as an encrypted container.
-pub fn encrypt_markdown_file_with_format(
+pub fn encrypt_markdown_file_with_options(
     input_md_path: &Path,
     output_path: &Path,
     password: &str,
     kdf: KdfParams,
     format: ContainerFormat,
+    language: EncodingLanguage,
 ) -> Result<()> {
     let raw_md = Zeroizing::new(fs::read_to_string(input_md_path)?);
     let title = input_md_path
@@ -401,8 +459,27 @@ pub fn encrypt_markdown_file_with_format(
         .to_string();
 
     let doc = InMemoryDocument::new_markdown(title, raw_md.as_str());
-    let _ = rekey_and_save_file_with_format(output_path, &doc, password, kdf, format)?;
+    let _ = rekey_and_save_file_with_options(output_path, &doc, password, kdf, format, language)?;
     Ok(())
+}
+
+/// Import a plaintext Markdown file from disk, encrypt it in memory with an explicit format,
+/// and save as an encrypted container.
+pub fn encrypt_markdown_file_with_format(
+    input_md_path: &Path,
+    output_path: &Path,
+    password: &str,
+    kdf: KdfParams,
+    format: ContainerFormat,
+) -> Result<()> {
+    encrypt_markdown_file_with_options(
+        input_md_path,
+        output_path,
+        password,
+        kdf,
+        format,
+        EncodingLanguage::default(),
+    )
 }
 
 /// Import a plaintext Markdown file from disk and encrypt it using the default low-entropy v2 format.

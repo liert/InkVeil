@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
 ### Added
+- **Multi-Language Low-Entropy Encoding Dictionaries (7 Languages)**
+  - Added 256-entry bijective dictionaries for **English (`en`)**, **Simplified Chinese (`zh`)**, **Japanese (`ja`)**, **Korean (`ko`)**, **French (`fr`)**, **Spanish (`es`)**, and **German (`de`)** across both `v2` single-file containers and `v3` fixed-24 KiB paged Vaults.
+  - Zero-header automatic language detection on open/inspect without breaking existing `v1`/`v2`/`v3` containers.
+  - Exposed `--lang` option in `inkveil-cli` (`encrypt`, `vault-init`) and language selector dropdowns in `inkveil-app` creation, import, and key-rotation dialogs.
 - **Single-File Paged Low-Entropy CoW Vault (`v3`)**
   - Stores nested virtual folders, all true document titles, and unlimited Markdown documents inside a single low-entropy file (`~4.22 bits/byte`, `ASCII text`, zero magic header).
   - Fixed 24 KiB on-disk page slots with variable-length English words and natural filler, enabling `O(modified pages)` localized CoW `seek` writes with alternating dual Root Slots (A/B) for crash safety and automatic free-page recycling.

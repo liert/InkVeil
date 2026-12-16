@@ -3,8 +3,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use inkveil_core::{
-    ContainerFormat, FILE_EXTENSION, InMemoryDocument, KdfParams, PagedVault,
-    encrypt_markdown_file_with_format, inspect_file, open_encrypted_file,
+    ContainerFormat, EncodingLanguage, FILE_EXTENSION, InMemoryDocument, KdfParams, PagedVault,
+    encrypt_markdown_file_with_options, inspect_file, open_encrypted_file,
 };
 use zeroize::Zeroizing;
 
@@ -21,6 +21,38 @@ impl From<FormatArg> for ContainerFormat {
         match value {
             FormatArg::LowEntropy => ContainerFormat::LowEntropyV2,
             FormatArg::Binary => ContainerFormat::BinaryV1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum LangArg {
+    /// English 英文短词表（默认）
+    En,
+    /// 简体中文常用汉字表
+    Zh,
+    /// 日本語假名+常用汉字表
+    Ja,
+    /// 한국어 常用韩语音节表
+    Ko,
+    /// Français 法语短词表
+    Fr,
+    /// Español 西班牙语短词表
+    Es,
+    /// Deutsch 德语短词表
+    De,
+}
+
+impl From<LangArg> for EncodingLanguage {
+    fn from(value: LangArg) -> Self {
+        match value {
+            LangArg::En => EncodingLanguage::English,
+            LangArg::Zh => EncodingLanguage::Chinese,
+            LangArg::Ja => EncodingLanguage::Japanese,
+            LangArg::Ko => EncodingLanguage::Korean,
+            LangArg::Fr => EncodingLanguage::French,
+            LangArg::Es => EncodingLanguage::Spanish,
+            LangArg::De => EncodingLanguage::German,
         }
     }
 }
@@ -45,9 +77,12 @@ enum Commands {
         /// 输出的加密文件路径（默认与输入同目录同名，后缀替换为 .inkveil）
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// 存储格式：low-entropy（默认，熵 ~4.2）或 binary（v1 紧凑二进制）
+        /// 存储格式：low-entropy（默认，低熵文本）或 binary（v1 紧凑二进制）
         #[arg(short, long, value_enum, default_value_t = FormatArg::LowEntropy)]
         format: FormatArg,
+        /// 低熵编码语言表：en / zh / ja / ko / fr / es / de（仅 low-entropy 格式生效）
+        #[arg(short, long, value_enum, default_value_t = LangArg::En)]
+        lang: LangArg,
         /// 通过命令行直接传入密码（仅推荐自动化测试；交互使用请省略该参数）
         #[arg(short, long)]
         password: Option<String>,
@@ -59,6 +94,9 @@ enum Commands {
         /// 加密库名称（仅存于密文内部）
         #[arg(short, long, default_value = "我的加密知识库")]
         name: String,
+        /// 低熵编码语言表：en / zh / ja / ko / fr / es / de
+        #[arg(short, long, value_enum, default_value_t = LangArg::En)]
+        lang: LangArg,
         /// 通过命令行直接传入主密码（交互使用请省略该参数）
         #[arg(short, long)]
         password: Option<String>,
@@ -117,6 +155,7 @@ fn run() -> Result<(), String> {
             input,
             output,
             format,
+            lang,
             password,
         } => {
             let out_path = output.unwrap_or_else(|| input.with_extension(FILE_EXTENSION));
@@ -125,19 +164,27 @@ fn run() -> Result<(), String> {
                 None => prompt_password(true)?,
             };
             let container_format: ContainerFormat = format.into();
-            encrypt_markdown_file_with_format(
+            let encoding_lang: EncodingLanguage = lang.into();
+            encrypt_markdown_file_with_options(
                 &input,
                 &out_path,
                 &pw,
                 KdfParams::default(),
                 container_format,
+                encoding_lang,
             )
             .map_err(|e| e.to_string())?;
             let info = inspect_file(&out_path).map_err(|e| e.to_string())?;
             println!("加密成功: {} -> {}", input.display(), out_path.display());
+            let lang_desc = info
+                .header
+                .language
+                .map(|l| format!(" | 编码语言: {}", l.label()))
+                .unwrap_or_default();
             println!(
-                "格式: {} | 文件大小: {} bytes | 香农信息熵: {:.3} bits/byte",
+                "格式: {}{} | 文件大小: {} bytes | 香农信息熵: {:.3} bits/byte",
                 info.header.format.label(),
+                lang_desc,
                 info.file_size,
                 info.shannon_entropy
             );
@@ -146,14 +193,22 @@ fn run() -> Result<(), String> {
         Commands::VaultInit {
             output,
             name,
+            lang,
             password,
         } => {
             let pw = match password {
                 Some(p) => Zeroizing::new(p),
                 None => prompt_password(true)?,
             };
-            let vault = PagedVault::create(&output, name, &pw, KdfParams::default())
-                .map_err(|e| e.to_string())?;
+            let encoding_lang: EncodingLanguage = lang.into();
+            let vault = PagedVault::create_with_language(
+                &output,
+                name,
+                &pw,
+                KdfParams::default(),
+                encoding_lang,
+            )
+            .map_err(|e| e.to_string())?;
             let info = PagedVault::inspect(&output).map_err(|e| e.to_string())?;
             println!(
                 "加密库创建成功: {} (库名=\"{}\")",
@@ -161,8 +216,12 @@ fn run() -> Result<(), String> {
                 vault.name()
             );
             println!(
-                "格式: 单文件分页低熵加密库 (v{} · 无魔数头) | 初始页数: {} | 文件大小: {} bytes | 香农信息熵: {:.3} bits/byte",
-                info.version, info.total_disk_pages, info.file_size, info.shannon_entropy
+                "格式: 单文件分页低熵加密库 (v{} · 无魔数头) | 编码语言: {} | 初始页数: {} | 文件大小: {} bytes | 香农信息熵: {:.3} bits/byte",
+                info.version,
+                info.language.label(),
+                info.total_disk_pages,
+                info.file_size,
+                info.shannon_entropy
             );
         }
         Commands::VaultImport {
@@ -204,6 +263,7 @@ fn run() -> Result<(), String> {
                     "容器格式: 单文件分页低熵加密库 (v{} · CoW 定长分页 · 无魔数头)",
                     vinfo.version
                 );
+                println!("编码语言: {}", vinfo.language.label());
                 println!("加密算法: Argon2id + BLAKE2b 子密钥 + XChaCha20-Poly1305 (AEAD)");
                 println!(
                     "KDF 参数: memory={} KiB, iterations={}, parallelism={}",
@@ -220,6 +280,9 @@ fn run() -> Result<(), String> {
             let info = inspect_file(&file).map_err(|e| e.to_string())?;
             println!("文件: {}", file.display());
             println!("容器格式: {}", info.header.format.label());
+            if let Some(lang) = info.header.language {
+                println!("编码语言: {}", lang.label());
+            }
             println!("加密算法: Argon2id + XChaCha20-Poly1305 (AEAD)");
             println!(
                 "KDF 参数: memory={} KiB, iterations={}, parallelism={}",

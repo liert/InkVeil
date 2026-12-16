@@ -5,13 +5,15 @@ pub mod format;
 pub mod low_entropy;
 pub mod memlock;
 pub mod vault;
+pub mod wordlists;
 
 pub use crypto::{
     SessionKey, decrypt_document, decrypt_document_with_session, encrypt_document,
-    encrypt_document_with_format, encrypt_document_with_session, encrypt_markdown_file,
-    encrypt_markdown_file_with_format, inspect_file, open_encrypted_file,
-    open_encrypted_file_with_session, rekey_and_save_file, rekey_and_save_file_with_format,
-    save_encrypted_file, save_encrypted_file_with_session,
+    encrypt_document_with_format, encrypt_document_with_options, encrypt_document_with_session,
+    encrypt_markdown_file, encrypt_markdown_file_with_format, encrypt_markdown_file_with_options,
+    inspect_file, open_encrypted_file, open_encrypted_file_with_session, rekey_and_save_file,
+    rekey_and_save_file_with_format, rekey_and_save_file_with_options, save_encrypted_file,
+    save_encrypted_file_with_session,
 };
 pub use document::{DocType, InMemoryDocument};
 pub use error::{InkVeilError, Result};
@@ -19,7 +21,10 @@ pub use format::{
     ContainerFormat, ContainerHeader, FILE_EXTENSION, FORMAT_VERSION, FORMAT_VERSION_V1,
     FORMAT_VERSION_V2, FileInspection, KdfParams, MAGIC,
 };
-pub use low_entropy::{VAULT_DISK_PAGE_LEN, VAULT_RAW_PAGE_LEN, shannon_entropy};
+pub use low_entropy::{
+    VAULT_DISK_PAGE_LEN, VAULT_RAW_PAGE_LEN, decode_fixed_page_with_lang,
+    decode_low_entropy_with_lang, encode_fixed_page_lang, encode_low_entropy_lang, shannon_entropy,
+};
 pub use memlock::{
     LockedSecret, LockedUtf8, ProcessHardeningReport, harden_process, with_desktop_portal_access,
 };
@@ -27,11 +32,158 @@ pub use vault::{
     IncrementalSaveReport, PagedVault, VAULT_FORMAT_VERSION, VaultDocEntry, VaultIndex,
     VaultInspection, normalize_folder_path,
 };
+pub use wordlists::EncodingLanguage;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn all_language_wordlists_have_256_unique_valid_entries() {
+        for lang in EncodingLanguage::ALL {
+            let words = lang.words();
+            let set: HashSet<&str> = words.iter().copied().collect();
+            assert_eq!(
+                set.len(),
+                256,
+                "wordlist for {} must have 256 unique entries",
+                lang.code()
+            );
+            for w in words {
+                assert!(!w.is_empty());
+                if lang.is_single_char_script() {
+                    assert_eq!(w.chars().count(), 1, "expected 1 char for {}", lang.code());
+                    assert_eq!(w.len(), 3, "expected 3 UTF-8 bytes for {}", lang.code());
+                } else {
+                    assert!(
+                        (2..=4).contains(&w.len()),
+                        "word '{w}' in {} must be 2..=4 ASCII bytes",
+                        lang.code()
+                    );
+                    assert!(
+                        w.bytes().all(|b| b.is_ascii_lowercase()),
+                        "word '{w}' in {} must be lowercase ASCII",
+                        lang.code()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_trip_v2_all_languages_and_auto_detect() {
+        let doc = InMemoryDocument::new_markdown(
+            "多语言编码测试",
+            "# Multi-Language Low-Entropy Test\n\n".repeat(12) + "机密正文仅在内存中解密。\n",
+        );
+        for lang in EncodingLanguage::ALL {
+            let encrypted = encrypt_document_with_options(
+                &doc,
+                "multi-lang-pass",
+                KdfParams::fast_for_test(),
+                ContainerFormat::LowEntropyV2,
+                lang,
+            )
+            .unwrap();
+
+            let text = std::str::from_utf8(&encrypted).expect("v2 output must be valid UTF-8");
+            assert!(!text.contains("INKVEIL"));
+            assert!(!text.contains("多语言编码测试"));
+            assert!(!text.contains("机密正文仅在内存中解密"));
+
+            let header = ContainerHeader::parse(&encrypted).unwrap();
+            assert_eq!(header.format, ContainerFormat::LowEntropyV2);
+            assert_eq!(
+                header.language,
+                Some(lang),
+                "auto-detect failed for {}",
+                lang.code()
+            );
+
+            let (decrypted, session_key) =
+                decrypt_document_with_session(&encrypted, "multi-lang-pass").unwrap();
+            assert_eq!(session_key.language(), lang);
+            assert_eq!(decrypted.title, doc.title);
+            assert_eq!(decrypted.content, doc.content);
+        }
+    }
+
+    #[test]
+    fn fixed_page_codec_all_languages_exact_slot_and_auto_detect() {
+        for lang in EncodingLanguage::ALL {
+            for seed in 0u8..4 {
+                let mut raw = [0u8; VAULT_RAW_PAGE_LEN];
+                for (i, b) in raw.iter_mut().enumerate() {
+                    *b = ((i as u32 * 53 + u32::from(seed) * 97) & 0xFF) as u8;
+                }
+                let encoded = encode_fixed_page_lang(&raw, lang).unwrap();
+                assert_eq!(encoded.len(), VAULT_DISK_PAGE_LEN);
+                assert!(std::str::from_utf8(&encoded).is_ok());
+
+                let (decoded, detected) = decode_fixed_page_with_lang(&encoded).unwrap();
+                assert_eq!(
+                    detected,
+                    lang,
+                    "fixed page language detect failed for {}",
+                    lang.code()
+                );
+                assert_eq!(decoded, raw);
+            }
+        }
+    }
+
+    #[test]
+    fn paged_vault_multilanguage_round_trip_and_rekey_language_switch() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("inkveil_vault_lang_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let vault_path = tmp_dir.join("notes_zh.txt");
+
+        let mut vault = PagedVault::create_with_language(
+            &vault_path,
+            "中文编码知识库",
+            "pass-zh",
+            KdfParams::fast_for_test(),
+            EncodingLanguage::Chinese,
+        )
+        .unwrap();
+        assert_eq!(vault.language(), EncodingLanguage::Chinese);
+
+        let doc = InMemoryDocument::new_markdown("秘密计划", "# 中文编码库测试\n\n正文内容。");
+        let (doc_id, _) = vault.create_document("归档", &doc).unwrap();
+        drop(vault);
+
+        let info = PagedVault::inspect(&vault_path).unwrap();
+        assert_eq!(info.language, EncodingLanguage::Chinese);
+
+        let mut reopened = PagedVault::open(&vault_path, "pass-zh").unwrap();
+        assert_eq!(reopened.language(), EncodingLanguage::Chinese);
+        assert_eq!(reopened.read_document(doc_id).unwrap().content, doc.content);
+
+        // Rotate password and switch Vault encoding dictionary to Japanese.
+        reopened
+            .change_password_with_language(
+                "pass-ja",
+                KdfParams::fast_for_test(),
+                EncodingLanguage::Japanese,
+            )
+            .unwrap();
+        assert_eq!(reopened.language(), EncodingLanguage::Japanese);
+        drop(reopened);
+
+        let info_ja = PagedVault::inspect(&vault_path).unwrap();
+        assert_eq!(info_ja.language, EncodingLanguage::Japanese);
+        let reopened_ja = PagedVault::open(&vault_path, "pass-ja").unwrap();
+        assert_eq!(reopened_ja.language(), EncodingLanguage::Japanese);
+        assert_eq!(
+            reopened_ja.read_document(doc_id).unwrap().content,
+            doc.content
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 
     #[test]
     fn wordlist_has_256_unique_lowercase_ascii_words() {

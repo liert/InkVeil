@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, Frame, Key, Layout, Margin, RichText, ScrollArea, TextEdit, Vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use inkveil_core::{
-    ContainerFormat, FILE_EXTENSION, InMemoryDocument, KdfParams, LockedUtf8, PagedVault,
-    ProcessHardeningReport, SessionKey, encrypt_markdown_file_with_format, inspect_file,
-    normalize_folder_path, open_encrypted_file_with_session, rekey_and_save_file_with_format,
-    save_encrypted_file_with_session, with_desktop_portal_access,
+    ContainerFormat, EncodingLanguage, FILE_EXTENSION, InMemoryDocument, KdfParams, LockedUtf8,
+    PagedVault, ProcessHardeningReport, SessionKey, encrypt_markdown_file_with_options,
+    inspect_file, normalize_folder_path, open_encrypted_file_with_session,
+    rekey_and_save_file_with_options, save_encrypted_file_with_session, with_desktop_portal_access,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -82,6 +82,7 @@ enum ModalState {
         input_md: PathBuf,
         output_inkveil: PathBuf,
         format: ContainerFormat,
+        language: EncodingLanguage,
         password: Zeroizing<String>,
         confirm_password: Zeroizing<String>,
         show_password: bool,
@@ -92,6 +93,7 @@ enum ModalState {
         title: String,
         output_inkveil: Option<PathBuf>,
         format: ContainerFormat,
+        language: EncodingLanguage,
         password: Zeroizing<String>,
         confirm_password: Zeroizing<String>,
         show_password: bool,
@@ -101,6 +103,7 @@ enum ModalState {
     CreateVault {
         vault_name: String,
         output_path: Option<PathBuf>,
+        language: EncodingLanguage,
         password: Zeroizing<String>,
         confirm_password: Zeroizing<String>,
         show_password: bool,
@@ -119,6 +122,7 @@ enum ModalState {
     },
     /// Prompt to rotate/change the encryption passphrase of the current single file or Vault.
     ChangePassword {
+        language: EncodingLanguage,
         new_password: Zeroizing<String>,
         confirm_password: Zeroizing<String>,
         show_password: bool,
@@ -634,8 +638,9 @@ impl InkVeilApp {
 
         if let Ok(vinfo) = PagedVault::inspect(&path) {
             let desc = format!(
-                "单文件分页加密库 (v{} · CoW 低熵 · 无魔数) · Argon2id ({} MiB, t={}, p={}) · 熵 {:.2} bits/B · {} 页",
+                "单文件分页加密库 (v{} · {}) · Argon2id ({} MiB, t={}, p={}) · 熵 {:.2} bits/B · {} 页",
                 vinfo.version,
+                vinfo.language.label(),
                 vinfo.kdf.m_cost_kib / 1024,
                 vinfo.kdf.t_cost,
                 vinfo.kdf.p_cost,
@@ -655,9 +660,15 @@ impl InkVeilApp {
 
         match inspect_file(&path) {
             Ok(info) => {
+                let lang_part = info
+                    .header
+                    .language
+                    .map(|l| format!(" · {}", l.label()))
+                    .unwrap_or_default();
                 let desc = format!(
-                    "{} · Argon2id ({} MiB, t={}, p={}) · 熵 {:.2} bits/B · {} 字节",
+                    "{}{} · Argon2id ({} MiB, t={}, p={}) · 熵 {:.2} bits/B · {} 字节",
                     info.header.format.label(),
+                    lang_part,
                     info.header.kdf.m_cost_kib / 1024,
                     info.header.kdf.t_cost,
                     info.header.kdf.p_cost,
@@ -686,6 +697,7 @@ impl InkVeilApp {
             input_md,
             output_inkveil,
             format: ContainerFormat::LowEntropyV2,
+            language: EncodingLanguage::default(),
             password: Zeroizing::new(String::new()),
             confirm_password: Zeroizing::new(String::new()),
             show_password: false,
@@ -723,6 +735,7 @@ impl InkVeilApp {
             title: "未命名加密笔记".to_string(),
             output_inkveil: None,
             format: ContainerFormat::LowEntropyV2,
+            language: EncodingLanguage::default(),
             password: Zeroizing::new(String::new()),
             confirm_password: Zeroizing::new(String::new()),
             show_password: false,
@@ -735,6 +748,7 @@ impl InkVeilApp {
         self.modal = ModalState::CreateVault {
             vault_name: "我的机密知识库".to_string(),
             output_path: None,
+            language: EncodingLanguage::default(),
             password: Zeroizing::new(String::new()),
             confirm_password: Zeroizing::new(String::new()),
             show_password: false,
@@ -760,11 +774,14 @@ impl InkVeilApp {
     }
 
     fn begin_change_password(&mut self) {
-        if self.session.is_none() {
-            return;
-        }
+        let current_lang = match &self.session {
+            Some(ActiveSession::SingleFile(s)) => s.session_key.language(),
+            Some(ActiveSession::Vault(v)) => v.vault.language(),
+            None => return,
+        };
         self.modal.clear_secrets();
         self.modal = ModalState::ChangePassword {
+            language: current_lang,
             new_password: Zeroizing::new(String::new()),
             confirm_password: Zeroizing::new(String::new()),
             show_password: false,
@@ -1058,16 +1075,26 @@ impl InkVeilApp {
                 );
                 match session {
                     ActiveSession::SingleFile(s) => {
+                        let lang_info = if s.session_key.format() == ContainerFormat::LowEntropyV2 {
+                            format!(" · {}", s.session_key.language().label())
+                        } else {
+                            String::new()
+                        };
                         ui.label(
-                            RichText::new(format!("文件格式: {}", s.session_key.format().label()))
-                                .small()
-                                .weak(),
+                            RichText::new(format!(
+                                "文件格式: {}{}",
+                                s.session_key.format().label(),
+                                lang_info
+                            ))
+                            .small()
+                            .weak(),
                         );
                     }
                     ActiveSession::Vault(v) => {
                         ui.label(
                             RichText::new(format!(
-                                "加密库: v3 单文件分页低熵 ({} 页 / {} 空闲)",
+                                "加密库: v3 分页低熵 · {} ({} 页 / {} 空闲)",
+                                v.vault.language().label(),
                                 v.vault.total_pages(),
                                 v.vault.free_page_count()
                             ))
@@ -1680,6 +1707,7 @@ impl InkVeilApp {
                 input_md,
                 output_inkveil,
                 format,
+                language,
                 password,
                 confirm_password,
                 show_password,
@@ -1720,7 +1748,7 @@ impl InkVeilApp {
                             ui.selectable_value(
                                 format,
                                 ContainerFormat::LowEntropyV2,
-                                "低熵文本 v2 (推荐·熵~4.2·无魔数)",
+                                "低熵文本 v2 (推荐·无魔数)",
                             );
                             ui.selectable_value(
                                 format,
@@ -1728,6 +1756,10 @@ impl InkVeilApp {
                                 "紧凑二进制 v1",
                             );
                         });
+                        if *format == ContainerFormat::LowEntropyV2 {
+                            ui.add_space(4.0);
+                            render_language_selector(ui, "import_lang_combo", language);
+                        }
                         ui.add_space(8.0);
 
                         ui.label("设置加密密码（仅用于内存中 Argon2id 派生密钥，绝不落盘）:");
@@ -1767,12 +1799,13 @@ impl InkVeilApp {
                                 } else if *password != *confirm_password {
                                     *error = Some("两次输入的密码不一致".to_string());
                                 } else {
-                                    match encrypt_markdown_file_with_format(
+                                    match encrypt_markdown_file_with_options(
                                         input_md,
                                         output_inkveil,
                                         password,
                                         KdfParams::default(),
                                         *format,
+                                        *language,
                                     ) {
                                         Ok(()) => {
                                             password.zeroize();
@@ -1795,6 +1828,7 @@ impl InkVeilApp {
                 title,
                 output_inkveil,
                 format,
+                language,
                 password,
                 confirm_password,
                 show_password,
@@ -1851,10 +1885,14 @@ impl InkVeilApp {
                             ui.selectable_value(
                                 format,
                                 ContainerFormat::LowEntropyV2,
-                                "低熵文本 v2 (推荐·熵~4.2·无魔数)",
+                                "低熵文本 v2 (推荐·无魔数)",
                             );
                             ui.selectable_value(format, ContainerFormat::BinaryV1, "紧凑二进制 v1");
                         });
+                        if *format == ContainerFormat::LowEntropyV2 {
+                            ui.add_space(4.0);
+                            render_language_selector(ui, "create_single_lang_combo", language);
+                        }
                         ui.add_space(8.0);
 
                         ui.label("设置加密密码:");
@@ -1890,12 +1928,13 @@ impl InkVeilApp {
                                         format!("# {title}\n\n在此输入您的加密 Markdown 内容...\n");
                                     let doc =
                                         InMemoryDocument::new_markdown(title.clone(), initial_md);
-                                    match rekey_and_save_file_with_format(
+                                    match rekey_and_save_file_with_options(
                                         &path,
                                         &doc,
                                         password,
                                         KdfParams::default(),
                                         *format,
+                                        *language,
                                     ) {
                                         Ok(session_key) => {
                                             password.zeroize();
@@ -1920,6 +1959,7 @@ impl InkVeilApp {
             ModalState::CreateVault {
                 vault_name,
                 output_path,
+                language,
                 password,
                 confirm_password,
                 show_password,
@@ -1977,6 +2017,8 @@ impl InkVeilApp {
                                 *output_path = Some(p);
                             }
                         });
+                        ui.add_space(6.0);
+                        render_language_selector(ui, "create_vault_lang_combo", language);
                         ui.add_space(8.0);
 
                         ui.label("设置主密码:");
@@ -2009,11 +2051,12 @@ impl InkVeilApp {
                                 } else if *password != *confirm_password {
                                     *error = Some("两次输入的主密码不一致".to_string());
                                 } else if let Some(path) = output_path.clone() {
-                                    match PagedVault::create(
+                                    match PagedVault::create_with_language(
                                         &path,
                                         vault_name.trim(),
                                         password,
                                         KdfParams::default(),
+                                        *language,
                                     ) {
                                         Ok(vault) => {
                                             password.zeroize();
@@ -2126,6 +2169,7 @@ impl InkVeilApp {
                     });
             }
             ModalState::ChangePassword {
+                language,
                 new_password,
                 confirm_password,
                 show_password,
@@ -2138,6 +2182,13 @@ impl InkVeilApp {
                     .default_width(460.0)
                     .max_width(460.0)
                     .show(ctx, |ui| {
+                        let supports_lang = match &self.session {
+                            Some(ActiveSession::SingleFile(s)) => {
+                                s.session_key.format() == ContainerFormat::LowEntropyV2
+                            }
+                            Some(ActiveSession::Vault(_)) => true,
+                            None => false,
+                        };
                         if let Some(session) = &self.session {
                             ui.label(format!("当前目标: {}", session.display_path()));
                         }
@@ -2146,6 +2197,10 @@ impl InkVeilApp {
                                 .small()
                                 .weak(),
                         );
+                        if supports_lang {
+                            ui.add_space(6.0);
+                            render_language_selector(ui, "rekey_lang_combo", language);
+                        }
                         ui.add_space(8.0);
 
                         ui.label("新密码:");
@@ -2180,12 +2235,13 @@ impl InkVeilApp {
                                 } else {
                                     match &mut self.session {
                                         Some(ActiveSession::SingleFile(s)) => {
-                                            match rekey_and_save_file_with_format(
+                                            match rekey_and_save_file_with_options(
                                                 &s.file_path,
                                                 &s.view.document,
                                                 new_password,
                                                 KdfParams::default(),
                                                 s.session_key.format(),
+                                                *language,
                                             ) {
                                                 Ok(new_session_key) => {
                                                     new_password.zeroize();
@@ -2198,10 +2254,11 @@ impl InkVeilApp {
                                             }
                                         }
                                         Some(ActiveSession::Vault(v)) => {
-                                            match v
-                                                .vault
-                                                .change_password(new_password, KdfParams::default())
-                                            {
+                                            match v.vault.change_password_with_language(
+                                                new_password,
+                                                KdfParams::default(),
+                                                *language,
+                                            ) {
                                                 Ok(()) => {
                                                     new_password.zeroize();
                                                     confirm_password.zeroize();
@@ -2357,6 +2414,20 @@ impl InkVeilApp {
             }
         }
     }
+}
+
+fn render_language_selector(ui: &mut egui::Ui, id: &str, language: &mut EncodingLanguage) {
+    ui.horizontal(|ui| {
+        ui.label("编码语言表:");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(language.label())
+            .width(220.0)
+            .show_ui(ui, |ui| {
+                for lang in EncodingLanguage::ALL {
+                    ui.selectable_value(language, lang, lang.label());
+                }
+            });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

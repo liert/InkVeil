@@ -27,10 +27,10 @@
 * **现代密码学组合**：采用 RustCrypto 官方实现的 **Argon2id**（默认 64 MiB 内存硬限制、3 轮迭代）派生 256-bit 密钥，结合 **XChaCha20-Poly1305 (AEAD)** 对标题、文档类型与正文进行认证加密，文件头与页元数据作为 AAD 参与防篡改校验。
 * **v3 单文件分页低熵 CoW 加密库（Paged Vault）**：
   * 将**多级虚拟文件夹树、全部真实文档名与任意数量 Markdown 文档**统一加密存储在**单个低熵文件**中（磁盘完全不暴露任何真实文件名与目录结构）；
-  * 每页固定 `4 KiB` 密文编码为定长 `24 KiB` 不等长英文词段落槽位（香农熵 `~4.22 bits/byte`，纯 `ASCII text`，无魔数头）；
+  * 每页固定 `4 KiB` 密文编码为定长 `24 KiB` 自然语言文本槽位（支持 **English / 简体中文 / 日本語 / 한국어 / Français / Español / Deutsch** 7 种常用语言编码表，无魔数头，打开时自动识别语言）；
   * 修改单篇文档时仅 `seek` 局部增量写入变更页 + 索引页 + 双根页（Slot A/B CoW 交替切换防断电损坏），其余文档在磁盘上一字节不动，空闲页自动回收复用；
   * 打开库仅解密目录索引，点击哪篇才按需惰性解密哪篇，切篇立即 `zeroize` 清零上一篇正文内存。
-* **v2 单文件低熵隐蔽文本格式**：单篇独立加密同样采用 256 常用英文短词双射编码 + `BLAKE2b-512(salt)` 头白化，香农熵 `~4.22 bits/byte`，支持任意文件后缀，打开或拖拽自动识别 v1 / v2 / v3 容器。
+* **v2 单文件低熵隐蔽文本格式**：单篇独立加密同样支持全部 **7 种自然语言 256 词/字双射编码表**（默认英文短词表，香农熵 `~4.20 bits/byte`；法/西/德语 `~3.94–4.06 bits/byte`；中/日/韩文更紧凑仅 `~3.2×` 体积）+ `BLAKE2b-512(salt)` 头白化，支持任意文件后缀，打开或拖拽自动识别 v1 / v2 / v3 容器与编码语言。
 
 ### 2. 纯内存会话与 OS 级内存保护
 * **原始密码零驻留**：解锁或新建后立即通过 `zeroize` 销毁原始明文密码，仅在内存中保留派生的 32 字节 `SessionKey`。
@@ -59,8 +59,9 @@ InkVeil 自动兼容以下三种容器格式（均不依赖文件扩展名）：
 | 对比维度 | v3 单文件分页加密库 (Vault) | v2 单文件低熵文本（默认） | v1 紧凑二进制（向后兼容） |
 | :--- | :--- | :--- | :--- |
 | **适用场景** | 多文档 + 多级目录树 + 彻底隐藏所有文件名 | 单篇文档独立加密 | 追求最小体积的单篇密文 |
-| **磁盘识别类型 (`file`)** | `ASCII text`（24 KiB 定长页槽） | `ASCII text` | `data` |
-| **实测香农信息熵** | **`~4.22 bits/byte`** | **`~4.22 bits/byte`** | `~7.91 bits/byte` |
+| **磁盘识别类型 (`file`)** | `ASCII text` / `UTF-8 text`（24 KiB 定长页槽） | `ASCII text` / `UTF-8 text` | `data` |
+| **多语言编码表** | `en` / `zh` / `ja` / `ko` / `fr` / `es` / `de`（自动识别） | `en` / `zh` / `ja` / `ko` / `fr` / `es` / `de`（自动识别） | 无 |
+| **实测香农信息熵** | **`~3.94–4.22 bits/byte`**（拉丁词表）/ `~5.1–5.7`（CJK） | **`~3.94–4.22 bits/byte`**（拉丁词表）/ `~5.1–5.7`（CJK） | `~7.91 bits/byte` |
 | **魔数头** | 无（Salt 驱动 BLAKE2b 掩码） | 无（Salt 驱动 BLAKE2b 掩码） | 8 字节 `INKVEIL\0` |
 | **保存方式** | CoW 定点 `seek` 增量写 + 双根页 A/B | 整文件原子密文替换 | 整文件原子密文替换 |
 | **加密算法** | Argon2id + BLAKE2b 子密钥 + XChaCha20-Poly1305 | Argon2id + XChaCha20-Poly1305 | Argon2id + XChaCha20-Poly1305 |
@@ -107,7 +108,8 @@ InkVeil/
 │   │   └── src/
 │   │       ├── crypto.rs      # Argon2id + XChaCha20-Poly1305、SessionKey、原子密文写入
 │   │       ├── format.rs      # v1 二进制 / v2 低熵双格式容器头解析与封装
-│   │       ├── low_entropy.rs # 256 词表双射编解码、BLAKE2b 头白化、香农熵计算
+│   │       ├── low_entropy.rs # 多语言低熵双射编解码、24 KiB 定长页槽、BLAKE2b 头白化与香农熵
+│   │       ├── wordlists.rs   # 7 种常见语言（en/zh/ja/ko/fr/es/de）256 词/字编码表定义
 │   │       ├── memlock.rs     # LockedSecret / LockedUtf8 (mlock/VirtualLock) 与进程加固
 │   │       ├── vault.rs       # v3 单文件分页低熵 CoW 加密库（双根页/链式索引/空闲页池）
 │   │       ├── document.rs    # InMemoryDocument 内存文档模型（Drop 自动 zeroize）
@@ -152,12 +154,12 @@ cargo run --release --bin inkveil -- samples/welcome.inkveil
 ### 2. 使用命令行工具（CLI）
 
 ```bash
-# 创建单文件分页低熵加密库（v3 Vault）并导入 Markdown
-cargo run --release --bin inkveil-cli -- vault-init notes.txt --name "我的加密知识库"
+# 创建单文件分页低熵加密库（v3 Vault，可通过 --lang 指定 en/zh/ja/ko/fr/es/de）并导入 Markdown
+cargo run --release --bin inkveil-cli -- vault-init notes.txt --name "我的加密知识库" --lang zh
 cargo run --release --bin inkveil-cli -- vault-import notes.txt samples/welcome.md --folder "入门/指引"
 
-# 将明文 Markdown 加密为默认 v2 单文件低熵无魔数头格式（可指定任意输出后缀）
-cargo run --release --bin inkveil-cli -- encrypt samples/welcome.md -o secret.inkveil
+# 将明文 Markdown 加密为默认 v2 单文件低熵无魔数头格式（可指定任意输出后缀与语言表）
+cargo run --release --bin inkveil-cli -- encrypt samples/welcome.md -o secret.inkveil --lang fr
 
 # 如需体积更小的 v1 紧凑二进制格式
 cargo run --release --bin inkveil-cli -- encrypt samples/welcome.md -o secret.inkveil --format binary

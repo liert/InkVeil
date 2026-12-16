@@ -16,10 +16,11 @@ use crate::document::{DocType, InMemoryDocument};
 use crate::error::{InkVeilError, Result};
 use crate::format::{KdfParams, NONCE_LEN, SALT_LEN, TAG_LEN};
 use crate::low_entropy::{
-    VAULT_DISK_PAGE_LEN, VAULT_RAW_PAGE_LEN, decode_fixed_page, derive_header_mask_with_domain,
-    encode_fixed_page, shannon_entropy,
+    VAULT_DISK_PAGE_LEN, VAULT_RAW_PAGE_LEN, decode_fixed_page, decode_fixed_page_with_lang,
+    derive_header_mask_with_domain, encode_fixed_page_lang, shannon_entropy,
 };
 use crate::memlock::LockedSecret;
+use crate::wordlists::EncodingLanguage;
 
 /// Container format version for v3 paged single-file low-entropy Vaults.
 pub const VAULT_FORMAT_VERSION: u8 = 3;
@@ -108,6 +109,7 @@ impl VaultIndex {
 #[derive(Debug, Clone)]
 pub struct VaultInspection {
     pub version: u8,
+    pub language: EncodingLanguage,
     pub kdf: KdfParams,
     pub total_disk_pages: u64,
     pub file_size: u64,
@@ -136,18 +138,30 @@ pub struct PagedVault {
     master_key: LockedSecret<KEY_LEN>,
     salt: [u8; SALT_LEN],
     kdf: KdfParams,
+    language: EncodingLanguage,
     active_slot: u8,
     root: RootMeta,
     index: VaultIndex,
 }
 
 impl PagedVault {
-    /// Create a brand-new single-file paged low-entropy Vault on disk and return the open handle.
+    /// Create a brand-new single-file paged low-entropy Vault on disk using the default English wordlist.
     pub fn create(
         path: impl AsRef<Path>,
         vault_name: impl Into<String>,
         password: &str,
         kdf: KdfParams,
+    ) -> Result<Self> {
+        Self::create_with_language(path, vault_name, password, kdf, EncodingLanguage::default())
+    }
+
+    /// Create a brand-new single-file paged low-entropy Vault on disk with an explicit encoding language.
+    pub fn create_with_language(
+        path: impl AsRef<Path>,
+        vault_name: impl Into<String>,
+        password: &str,
+        kdf: KdfParams,
+        language: EncodingLanguage,
     ) -> Result<Self> {
         if password.is_empty() {
             return Err(InkVeilError::EmptyPassword);
@@ -189,13 +203,22 @@ impl PagedVault {
             &index,
             &root.index_pages,
             root.index_generation,
+            language,
         )?;
 
         // Write Root Slot A (Page 0) with generation 1 and initialize Slot B (Page 1) with generation 0.
-        write_root_slot(&mut file, 0, &master_key, &salt, kdf, &root)?;
+        write_root_slot(&mut file, 0, &master_key, &salt, kdf, &root, language)?;
         let mut standby_root = root.clone();
         standby_root.generation = 0;
-        write_root_slot(&mut file, 1, &master_key, &salt, kdf, &standby_root)?;
+        write_root_slot(
+            &mut file,
+            1,
+            &master_key,
+            &salt,
+            kdf,
+            &standby_root,
+            language,
+        )?;
         standby_root.wipe();
 
         file.sync_all()?;
@@ -210,6 +233,7 @@ impl PagedVault {
             master_key,
             salt,
             kdf,
+            language,
             active_slot: 0,
             root,
             index,
@@ -237,30 +261,30 @@ impl PagedVault {
         file.read_exact(&mut slot0_disk)?;
         file.read_exact(&mut slot1_disk)?;
 
-        let slot0_raw = decode_fixed_page(&slot0_disk);
-        let slot1_raw = decode_fixed_page(&slot1_disk);
+        let slot0_dec = decode_fixed_page_with_lang(&slot0_disk);
+        let slot1_dec = decode_fixed_page_with_lang(&slot1_disk);
 
-        // Parse salt & KDF from whichever slot has a valid v3 header first (both share the same salt/kdf).
-        let (salt, kdf) = slot0_raw
+        // Parse salt, KDF & detected encoding language from whichever slot has a valid v3 header first.
+        let (salt, kdf, language) = slot0_dec
             .as_ref()
             .ok()
-            .and_then(|r| parse_root_header(r).ok())
+            .and_then(|(r, lang)| parse_root_header(r).ok().map(|(s, k)| (s, k, *lang)))
             .or_else(|| {
-                slot1_raw
+                slot1_dec
                     .as_ref()
                     .ok()
-                    .and_then(|r| parse_root_header(r).ok())
+                    .and_then(|(r, lang)| parse_root_header(r).ok().map(|(s, k)| (s, k, *lang)))
             })
             .ok_or(InkVeilError::InvalidMagic)?;
 
         let master_key = derive_master_key(password.as_bytes(), &salt, kdf)?;
 
-        let decoded0 = slot0_raw
+        let decoded0 = slot0_dec
             .ok()
-            .and_then(|r| decrypt_root_slot(&r, 0, &master_key).ok());
-        let decoded1 = slot1_raw
+            .and_then(|(r, _)| decrypt_root_slot(&r, 0, &master_key).ok());
+        let decoded1 = slot1_dec
             .ok()
-            .and_then(|r| decrypt_root_slot(&r, 1, &master_key).ok());
+            .and_then(|(r, _)| decrypt_root_slot(&r, 1, &master_key).ok());
 
         let (active_slot, root) = match (decoded0, decoded1) {
             (Some(r0), Some(r1)) => {
@@ -288,6 +312,7 @@ impl PagedVault {
             master_key,
             salt,
             kdf,
+            language,
             active_slot,
             root,
             index,
@@ -311,13 +336,13 @@ impl PagedVault {
         file.read_exact(&mut slot0_disk)?;
         file.read_exact(&mut slot1_disk)?;
 
-        let (_salt, kdf) = decode_fixed_page(&slot0_disk)
+        let (_salt, kdf, language) = decode_fixed_page_with_lang(&slot0_disk)
             .ok()
-            .and_then(|r| parse_root_header(&r).ok())
+            .and_then(|(r, lang)| parse_root_header(&r).ok().map(|(s, k)| (s, k, lang)))
             .or_else(|| {
-                decode_fixed_page(&slot1_disk)
+                decode_fixed_page_with_lang(&slot1_disk)
                     .ok()
-                    .and_then(|r| parse_root_header(&r).ok())
+                    .and_then(|(r, lang)| parse_root_header(&r).ok().map(|(s, k)| (s, k, lang)))
             })
             .ok_or(InkVeilError::InvalidMagic)?;
 
@@ -330,6 +355,7 @@ impl PagedVault {
 
         Ok(VaultInspection {
             version: VAULT_FORMAT_VERSION,
+            language,
             kdf,
             total_disk_pages: file_size / (VAULT_DISK_PAGE_LEN as u64),
             file_size,
@@ -343,6 +369,10 @@ impl PagedVault {
 
     pub fn name(&self) -> &str {
         &self.root.vault_name
+    }
+
+    pub fn language(&self) -> EncodingLanguage {
+        self.language
     }
 
     pub fn is_memory_locked(&self) -> bool {
@@ -454,6 +484,7 @@ impl PagedVault {
             &doc_pages,
             doc_generation,
             &payload,
+            self.language,
         )?;
 
         let mut next_index = self.index.clone();
@@ -513,6 +544,7 @@ impl PagedVault {
             &new_doc_pages,
             next_doc_gen,
             &payload,
+            self.language,
         )?;
 
         // Old document pages become reusable in the NEXT generation's free pool.
@@ -555,8 +587,18 @@ impl PagedVault {
     }
 
     /// Rotate the Vault master passphrase (fresh Salt, fresh Nonces, re-encrypts all active documents
-    /// atomically into a new temp file and replaces the Vault file on disk).
+    /// atomically into a new temp file and replaces the Vault file on disk), preserving the encoding language.
     pub fn change_password(&mut self, new_password: &str, new_kdf: KdfParams) -> Result<()> {
+        self.change_password_with_language(new_password, new_kdf, self.language)
+    }
+
+    /// Rotate the Vault master passphrase and optionally switch the low-entropy encoding language.
+    pub fn change_password_with_language(
+        &mut self,
+        new_password: &str,
+        new_kdf: KdfParams,
+        language: EncodingLanguage,
+    ) -> Result<()> {
         if new_password.is_empty() {
             return Err(InkVeilError::EmptyPassword);
         }
@@ -568,11 +610,12 @@ impl PagedVault {
             PathBuf::from(os)
         };
 
-        let mut fresh = Self::create(
+        let mut fresh = Self::create_with_language(
             &tmp_path,
             self.root.vault_name.clone(),
             new_password,
             new_kdf,
+            language,
         )?;
         for folder in &self.index.folders {
             fresh.create_folder(folder)?;
@@ -672,6 +715,7 @@ impl PagedVault {
             &next_index,
             &allocated_idx_pages,
             next_index_gen,
+            self.language,
         )?;
 
         // 2. Sync all newly written data + index pages BEFORE flipping the root slot.
@@ -693,6 +737,7 @@ impl PagedVault {
             &self.salt,
             self.kdf,
             &next_root,
+            self.language,
         )?;
         file.sync_all()?;
 
@@ -804,6 +849,7 @@ fn write_root_slot(
     salt: &[u8; SALT_LEN],
     kdf: KdfParams,
     root: &RootMeta,
+    language: EncodingLanguage,
 ) -> Result<()> {
     let mut meta = [0u8; 13];
     meta[0] = VAULT_FORMAT_VERSION;
@@ -856,7 +902,7 @@ fn write_root_slot(
     raw[29..53].copy_from_slice(&nonce_bytes);
     raw[53..].copy_from_slice(&ct);
 
-    write_disk_page(file, u32::from(slot_id), &raw)
+    write_disk_page(file, u32::from(slot_id), &raw, language)
 }
 
 fn decrypt_root_slot(
@@ -914,6 +960,7 @@ fn write_index_pages(
     index: &VaultIndex,
     index_pages: &[u32],
     index_generation: u64,
+    language: EncodingLanguage,
 ) -> Result<()> {
     let payload = Zeroizing::new(
         serde_json::to_vec(index).map_err(|e| InkVeilError::PayloadSerialization(e.to_string()))?,
@@ -928,6 +975,7 @@ fn write_index_pages(
         index_pages,
         index_generation,
         &payload,
+        language,
     )
 }
 
@@ -963,6 +1011,7 @@ fn write_page_chain(
     pages: &[u32],
     generation: u64,
     payload: &[u8],
+    language: EncodingLanguage,
 ) -> Result<()> {
     if pages.is_empty() {
         return Err(InkVeilError::CorruptedContainer);
@@ -1015,7 +1064,7 @@ fn write_page_chain(
         raw[0..NONCE_LEN].copy_from_slice(&nonce_bytes);
         raw[NONCE_LEN..].copy_from_slice(&ct);
 
-        write_disk_page(file, page_id, &raw)?;
+        write_disk_page(file, page_id, &raw, language)?;
     }
 
     Ok(())
@@ -1103,8 +1152,13 @@ fn build_page_aad(
     aad
 }
 
-fn write_disk_page(file: &mut File, page_id: u32, raw: &[u8; VAULT_RAW_PAGE_LEN]) -> Result<()> {
-    let encoded = encode_fixed_page(raw)?;
+fn write_disk_page(
+    file: &mut File,
+    page_id: u32,
+    raw: &[u8; VAULT_RAW_PAGE_LEN],
+    language: EncodingLanguage,
+) -> Result<()> {
+    let encoded = encode_fixed_page_lang(raw, language)?;
     let offset = u64::from(page_id) * (VAULT_DISK_PAGE_LEN as u64);
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(&encoded)?;
