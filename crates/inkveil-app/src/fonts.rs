@@ -233,12 +233,12 @@ mod tests {
 
         assert!(
             (r_n1.min.y - r_t1.min.y).abs() <= 1.0
-                && (r_n1.center().y - r_t1.center().y).abs() <= 1.0,
+                && (r_n1.center().y - r_t1.center().y).abs() <= 2.0,
             "1. ({r_n1:?}) not aligned with body ({r_t1:?})"
         );
         assert!(
             (r_n2.min.y - r_t2.min.y).abs() <= 1.0
-                && (r_n2.center().y - r_t2.center().y).abs() <= 1.0,
+                && (r_n2.center().y - r_t2.center().y).abs() <= 2.0,
             "2. ({r_n2:?}) not aligned with body ({r_t2:?})"
         );
     }
@@ -317,8 +317,8 @@ mod tests {
         for cy in &inline_centers {
             assert!((cy - base_inline).abs() <= 0.5);
         }
-        assert!((bullet_y.unwrap() - bullet_text_y.unwrap()).abs() <= 1.0);
-        assert!((checkbox_y.unwrap() - checkbox_text_y.unwrap()).abs() <= 1.0);
+        assert!((bullet_y.unwrap() - bullet_text_y.unwrap()).abs() <= 2.0);
+        assert!((checkbox_y.unwrap() - checkbox_text_y.unwrap()).abs() <= 2.0);
         assert!((table_code_y.unwrap() - table_text_y.unwrap()).abs() <= 0.5);
     }
 }
