@@ -493,13 +493,25 @@ impl InkVeilApp {
                     );
                     ui.separator();
 
-                    if ui.button("📂 打开").on_hover_text("打开 .inkveil 加密文件").clicked() {
+                    if ui
+                        .button("📂 打开")
+                        .on_hover_text("打开 .inkveil 加密文件")
+                        .clicked()
+                    {
                         self.open_encrypted_dialog();
                     }
-                    if ui.button("🔐 导入 MD").on_hover_text("将本地 .md 加密为 .inkveil").clicked() {
+                    if ui
+                        .button("🔐 导入 MD")
+                        .on_hover_text("将本地 .md 加密为 .inkveil")
+                        .clicked()
+                    {
                         self.import_markdown_dialog();
                     }
-                    if ui.button("📝 新建").on_hover_text("新建加密 Markdown 文档").clicked() {
+                    if ui
+                        .button("📝 新建")
+                        .on_hover_text("新建加密 Markdown 文档")
+                        .clicked()
+                    {
                         self.begin_create_new();
                     }
 
@@ -543,8 +555,7 @@ impl InkVeilApp {
 
                         if ui
                             .button(
-                                RichText::new("🔒 锁定")
-                                    .color(Color32::from_rgb(248, 113, 113)),
+                                RichText::new("🔒 锁定").color(Color32::from_rgb(248, 113, 113)),
                             )
                             .on_hover_text("立即锁定并清零内存明文与会话密钥 (Ctrl+L)")
                             .clicked()
@@ -582,7 +593,10 @@ impl InkVeilApp {
                             }
                             ui.separator();
                             ui.checkbox(&mut self.lock_on_minimize, "窗口最小化时自动锁定");
-                            ui.checkbox(&mut self.veil_on_unfocus, "切出窗口自动隐私遮罩（防肩窥）");
+                            ui.checkbox(
+                                &mut self.veil_on_unfocus,
+                                "切出窗口自动隐私遮罩（防肩窥）",
+                            );
                             ui.checkbox(
                                 &mut self.block_clipboard_copy,
                                 "防复制保护（禁止明文写入系统剪贴板）",
@@ -659,7 +673,9 @@ impl InkVeilApp {
 
         if convert_low_entropy_requested {
             if let Some(session) = &mut self.session {
-                session.session_key.set_format(ContainerFormat::LowEntropyV2);
+                session
+                    .session_key
+                    .set_format(ContainerFormat::LowEntropyV2);
             }
             self.save_current_with_session_key();
         }
@@ -1026,8 +1042,7 @@ impl InkVeilApp {
                         if let Some(err) = error {
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new(err.as_str())
-                                    .color(Color32::from_rgb(248, 113, 113)),
+                                RichText::new(err.as_str()).color(Color32::from_rgb(248, 113, 113)),
                             );
                         }
 
@@ -1231,11 +1246,7 @@ impl InkVeilApp {
                                 ContainerFormat::LowEntropyV2,
                                 "低熵文本 v2 (推荐·熵~4.2·无魔数)",
                             );
-                            ui.selectable_value(
-                                format,
-                                ContainerFormat::BinaryV1,
-                                "紧凑二进制 v1",
-                            );
+                            ui.selectable_value(format, ContainerFormat::BinaryV1, "紧凑二进制 v1");
                         });
                         ui.add_space(8.0);
 
@@ -1256,8 +1267,7 @@ impl InkVeilApp {
                         if let Some(err) = error {
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new(err.as_str())
-                                    .color(Color32::from_rgb(248, 113, 113)),
+                                RichText::new(err.as_str()).color(Color32::from_rgb(248, 113, 113)),
                             );
                         }
 
@@ -1269,9 +1279,8 @@ impl InkVeilApp {
                                 } else if *password != *confirm_password {
                                     *error = Some("两次输入的密码不一致".to_string());
                                 } else if let Some(path) = output_inkveil.clone() {
-                                    let initial_md = format!(
-                                        "# {title}\n\n在此输入您的加密 Markdown 内容...\n"
-                                    );
+                                    let initial_md =
+                                        format!("# {title}\n\n在此输入您的加密 Markdown 内容...\n");
                                     let doc =
                                         InMemoryDocument::new_markdown(title.clone(), initial_md);
                                     match rekey_and_save_file_with_format(
@@ -1284,8 +1293,7 @@ impl InkVeilApp {
                                         Ok(session_key) => {
                                             password.zeroize();
                                             confirm_password.zeroize();
-                                            action =
-                                                ModalAction::CreateOk(path, doc, session_key);
+                                            action = ModalAction::CreateOk(path, doc, session_key);
                                         }
                                         Err(e) => *error = Some(e.to_string()),
                                     }
@@ -1423,7 +1431,10 @@ impl InkVeilApp {
                 self.last_activity = Instant::now();
                 self.modal = ModalState::None;
                 self.status_banner = Some((
-                    format!("已创建加密文档（会话密钥已锁页，支持 Ctrl+S 保存）: {}", path.display()),
+                    format!(
+                        "已创建加密文档（会话密钥已锁页，支持 Ctrl+S 保存）: {}",
+                        path.display()
+                    ),
                     false,
                 ));
             }
@@ -1435,7 +1446,10 @@ impl InkVeilApp {
                     session.dirty = false;
                     session.refresh_toc();
                     self.status_banner = Some((
-                        format!("密码已更换并使用新 Salt/Nonce 重新加密: {}", session.file_path.display()),
+                        format!(
+                            "密码已更换并使用新 Salt/Nonce 重新加密: {}",
+                            session.file_path.display()
+                        ),
                         false,
                     ));
                 }

@@ -156,8 +156,7 @@ pub fn encrypt_document_with_session(
 
     // Serialize document into a Zeroizing buffer so intermediate plaintext JSON is wiped on drop.
     let plaintext = Zeroizing::new(
-        serde_json::to_vec(doc)
-            .map_err(|e| InkVeilError::PayloadSerialization(e.to_string()))?,
+        serde_json::to_vec(doc).map_err(|e| InkVeilError::PayloadSerialization(e.to_string()))?,
     );
 
     let cipher = XChaCha20Poly1305::new(session_key.key.as_bytes().into());
@@ -229,11 +228,7 @@ pub fn encrypt_document_with_format(
 }
 
 /// Encrypt an [`InMemoryDocument`] into raw container bytes using the default low-entropy v2 format.
-pub fn encrypt_document(
-    doc: &InMemoryDocument,
-    password: &str,
-    kdf: KdfParams,
-) -> Result<Vec<u8>> {
+pub fn encrypt_document(doc: &InMemoryDocument, password: &str, kdf: KdfParams) -> Result<Vec<u8>> {
     encrypt_document_with_format(doc, password, kdf, ContainerFormat::default())
 }
 

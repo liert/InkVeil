@@ -208,4 +208,6 @@ InkVeil 依托以下优秀开源项目构建，避免重复造轮子：
 
 ## 开源协议
 
-本项目采用 **MIT OR Apache-2.0** 双重许可，详情见 [LICENSE-MIT](LICENSE-MIT)。
+本项目采用 **MIT OR Apache-2.0** 双重许可，详情见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)。
+
+另请参阅：[更新日志 (CHANGELOG)](CHANGELOG.md) · [安全策略 (SECURITY)](SECURITY.md) · [贡献指南 (CONTRIBUTING)](CONTRIBUTING.md)

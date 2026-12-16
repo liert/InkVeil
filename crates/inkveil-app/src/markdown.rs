@@ -122,10 +122,7 @@ pub fn prepare_markdown_for_render(markdown: &str) -> String {
         if let Some((fence_ch, fence_len)) = in_fence {
             out.push_str(line);
             out.push_str(ending);
-            let closing_len = trimmed_start
-                .chars()
-                .take_while(|&c| c == fence_ch)
-                .count();
+            let closing_len = trimmed_start.chars().take_while(|&c| c == fence_ch).count();
             if closing_len >= fence_len && trimmed_start[closing_len..].trim().is_empty() {
                 in_fence = None;
             }
@@ -135,10 +132,7 @@ pub fn prepare_markdown_for_render(markdown: &str) -> String {
         if let Some(first_ch) = trimmed_start.chars().next()
             && (first_ch == '`' || first_ch == '~')
         {
-            let fence_len = trimmed_start
-                .chars()
-                .take_while(|&c| c == first_ch)
-                .count();
+            let fence_len = trimmed_start.chars().take_while(|&c| c == first_ch).count();
             if fence_len >= 3 {
                 in_fence = Some((first_ch, fence_len));
                 out.push_str(line);

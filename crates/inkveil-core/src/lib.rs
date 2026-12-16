@@ -42,7 +42,8 @@ mod tests {
     fn round_trip_low_entropy_v2_has_natural_text_entropy_and_no_magic() {
         let doc = InMemoryDocument::new_markdown(
             "机密笔记",
-            "# InkVeil 墨隐\n\n".repeat(40) + "这是一段**仅在内存中解密**的低熵隐蔽加密 Markdown 内容。\n",
+            "# InkVeil 墨隐\n\n".repeat(40)
+                + "这是一段**仅在内存中解密**的低熵隐蔽加密 Markdown 内容。\n",
         );
         let password = "correct-horse-battery-staple";
         let encrypted = encrypt_document(&doc, password, KdfParams::fast_for_test()).unwrap();

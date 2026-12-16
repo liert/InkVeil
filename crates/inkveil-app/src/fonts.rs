@@ -39,11 +39,17 @@ fn candidate_cjk_fonts() -> Vec<FontCandidate> {
             FontCandidate::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
             FontCandidate::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc", 2),
             FontCandidate::new("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
-            FontCandidate::new("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 2),
+            FontCandidate::new(
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                2,
+            ),
             FontCandidate::new("/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf", 0),
             FontCandidate::new("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
             FontCandidate::new("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
-            FontCandidate::new("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 0),
+            FontCandidate::new(
+                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+                0,
+            ),
         ]
     }
     #[cfg(target_os = "macos")]
@@ -109,7 +115,9 @@ fn try_register_primary_cjk(fonts: &mut FontDefinitions, candidates: &[FontCandi
             font_data.index = cand.index;
 
             let font_key = "inkveil_cjk".to_owned();
-            fonts.font_data.insert(font_key.clone(), Arc::new(font_data));
+            fonts
+                .font_data
+                .insert(font_key.clone(), Arc::new(font_data));
 
             // Insert as the PRIMARY proportional font so ASCII digits/punctuation (e.g. `1.`, `2.`)
             // and CJK body text share identical line height and baseline alignment.
@@ -224,11 +232,13 @@ mod tests {
         let (r_n2, r_t2) = (num2_rect.unwrap(), text2_rect.unwrap());
 
         assert!(
-            (r_n1.min.y - r_t1.min.y).abs() <= 1.0 && (r_n1.center().y - r_t1.center().y).abs() <= 1.0,
+            (r_n1.min.y - r_t1.min.y).abs() <= 1.0
+                && (r_n1.center().y - r_t1.center().y).abs() <= 1.0,
             "1. ({r_n1:?}) not aligned with body ({r_t1:?})"
         );
         assert!(
-            (r_n2.min.y - r_t2.min.y).abs() <= 1.0 && (r_n2.center().y - r_t2.center().y).abs() <= 1.0,
+            (r_n2.min.y - r_t2.min.y).abs() <= 1.0
+                && (r_n2.center().y - r_t2.center().y).abs() <= 1.0,
             "2. ({r_n2:?}) not aligned with body ({r_t2:?})"
         );
     }
@@ -279,7 +289,8 @@ mod tests {
                     let text = ts.galley.text();
                     let r = ts.galley.rect.translate(ts.pos.to_vec2());
                     match text {
-                        "普通中文与 " | "inline_code" | "粗体" | "斜体" | "删除线" | "链接" => {
+                        "普通中文与 " | "inline_code" | "粗体" | "斜体" | "删除线" | "链接" =>
+                        {
                             inline_centers.push(r.center().y);
                         }
                         "无序列表项一" => bullet_text_y = Some(r.center().y),
@@ -289,15 +300,13 @@ mod tests {
                         _ => {}
                     }
                 }
-                egui::epaint::Shape::Circle(c) => {
-                    if bullet_y.is_none() {
-                        bullet_y = Some(c.center.y);
-                    }
+                egui::epaint::Shape::Circle(c) if bullet_y.is_none() => {
+                    bullet_y = Some(c.center.y);
                 }
-                egui::epaint::Shape::Rect(r) => {
-                    if checkbox_y.is_none() && (r.rect.height() - 14.0).abs() < 1.0 {
-                        checkbox_y = Some(r.rect.center().y);
-                    }
+                egui::epaint::Shape::Rect(r)
+                    if checkbox_y.is_none() && (r.rect.height() - 14.0).abs() < 1.0 =>
+                {
+                    checkbox_y = Some(r.rect.center().y);
                 }
                 _ => {}
             }
