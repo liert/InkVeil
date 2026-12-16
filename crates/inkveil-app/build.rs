@@ -57,7 +57,8 @@ END
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_env == "msvc" {
         let res_path = out_dir.join("inkveil.res");
-        let status = Command::new("rc.exe")
+        let rc_bin = find_windows_rc().unwrap_or_else(|| PathBuf::from("rc.exe"));
+        let status = Command::new(&rc_bin)
             .args(["/nologo", "/fo"])
             .arg(&res_path)
             .arg(&rc_path)
@@ -91,4 +92,27 @@ END
             println!("cargo:warning=windres not found; Windows EXE resource icon skipped");
         }
     }
+}
+
+/// Locate Windows SDK `rc.exe` on MSVC hosts (such as GitHub Actions `windows-latest`)
+/// where `rc.exe` lives under `Windows Kits\10\bin\<version>\x64\rc.exe` outside default PATH.
+fn find_windows_rc() -> Option<PathBuf> {
+    if Command::new("rc.exe").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("rc.exe"));
+    }
+    let kits_bin = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut versions: Vec<PathBuf> = fs::read_dir(&kits_bin)
+        .ok()?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    versions.sort();
+    versions.reverse();
+    for ver_dir in versions {
+        let candidate = ver_dir.join("x64").join("rc.exe");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
 }

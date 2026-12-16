@@ -5,6 +5,21 @@ All notable changes to **InkVeil（墨隐）** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Single-File Paged Low-Entropy CoW Vault (`v3`)**
+  - Stores nested virtual folders, all true document titles, and unlimited Markdown documents inside a single low-entropy file (`~4.22 bits/byte`, `ASCII text`, zero magic header).
+  - Fixed 24 KiB on-disk page slots with variable-length English words and natural filler, enabling `O(modified pages)` localized CoW `seek` writes with alternating dual Root Slots (A/B) for crash safety and automatic free-page recycling.
+  - Per-document BLAKE2b subkeys and page-bound AEAD AAD prevent page swapping or rollback; documents are decrypted strictly on demand and wiped immediately when switching documents.
+  - Added GUI Vault creation, folder/document tree sidebar, in-vault document import/delete, and CLI `vault-init` / `vault-import` commands.
+- **Responsive Toolbar & Status Bar**
+  - Consolidated toolbar menus (`📂 文件`, `🛡 安全`, `🎨 视图`) with automatic narrow-window wrapping (`< 600 px`) and `egui::Sides` truncation on the bottom status bar to eliminate overlap at small sizes or high zoom.
+
+### Fixed
+- Fixed Windows CI Clippy `-D warnings` unused variable error on `report` in `inkveil-core` tests.
+- Added automatic Windows SDK `rc.exe` discovery in `crates/inkveil-app/build.rs` so MSVC builds on GitHub Actions embed `assets/icon.ico` properly.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

@@ -34,7 +34,7 @@ fn main() -> eframe::Result {
         .with_app_id("inkveil")
         .with_title("InkVeil 墨隐 — 加密文档纯内存阅读器")
         .with_inner_size([1160.0, 780.0])
-        .with_min_inner_size([760.0, 480.0])
+        .with_min_inner_size([480.0, 380.0])
         .with_drag_and_drop(true);
 
     if let Some(icon) = load_app_icon() {

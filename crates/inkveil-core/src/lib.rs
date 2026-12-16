@@ -4,6 +4,7 @@ pub mod error;
 pub mod format;
 pub mod low_entropy;
 pub mod memlock;
+pub mod vault;
 
 pub use crypto::{
     SessionKey, decrypt_document, decrypt_document_with_session, encrypt_document,
@@ -18,9 +19,13 @@ pub use format::{
     ContainerFormat, ContainerHeader, FILE_EXTENSION, FORMAT_VERSION, FORMAT_VERSION_V1,
     FORMAT_VERSION_V2, FileInspection, KdfParams, MAGIC,
 };
-pub use low_entropy::shannon_entropy;
+pub use low_entropy::{VAULT_DISK_PAGE_LEN, VAULT_RAW_PAGE_LEN, shannon_entropy};
 pub use memlock::{
     LockedSecret, LockedUtf8, ProcessHardeningReport, harden_process, with_desktop_portal_access,
+};
+pub use vault::{
+    IncrementalSaveReport, PagedVault, VAULT_FORMAT_VERSION, VaultDocEntry, VaultIndex,
+    VaultInspection, normalize_folder_path,
 };
 
 #[cfg(test)]
@@ -184,8 +189,9 @@ mod tests {
     #[test]
     fn locked_secret_wipes_and_hardens_process() {
         let report = harden_process();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         assert!(report.core_dump_disabled);
+        let _ = report;
 
         let mut raw = [0xAAu8; 32];
         let mut locked = LockedSecret::from_bytes_zeroizing(&mut raw);
@@ -198,5 +204,149 @@ mod tests {
         assert_eq!(locked_text.as_str(), "机密正文测试");
         locked_text.wipe();
         assert!(locked_text.as_str().bytes().all(|b| b == 0));
+    }
+
+    #[test]
+    fn fixed_page_low_entropy_codec_exact_slot_and_low_entropy() {
+        for seed in 0u8..8 {
+            let mut raw = [0u8; VAULT_RAW_PAGE_LEN];
+            for (i, b) in raw.iter_mut().enumerate() {
+                *b = ((i as u32 * 37 + u32::from(seed) * 101) & 0xFF) as u8;
+            }
+            let encoded = low_entropy::encode_fixed_page(&raw).unwrap();
+            assert_eq!(encoded.len(), VAULT_DISK_PAGE_LEN);
+            assert!(encoded.is_ascii());
+            let ent = shannon_entropy(&encoded);
+            assert!(ent < 4.5, "expected fixed page entropy < 4.5, got {ent:.4}");
+            let decoded = low_entropy::decode_fixed_page(&encoded).unwrap();
+            assert_eq!(decoded, raw);
+        }
+    }
+
+    #[test]
+    fn paged_vault_cow_incremental_write_multipage_and_recovery() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("inkveil_vault_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let vault_path = tmp_dir.join("notes.txt");
+
+        // 1. Create Vault & add folders + multi-page doc A + small doc B.
+        let mut vault = PagedVault::create(
+            &vault_path,
+            "我的机密知识库",
+            "vault-pass-1",
+            KdfParams::fast_for_test(),
+        )
+        .unwrap();
+        vault.create_folder("工作/架构").unwrap();
+
+        let long_content = "# 超长设计文档\n\n".to_string()
+            + &"这是一段跨越多个加密数据页的机密 Markdown 内容。".repeat(300);
+        let doc_a = InMemoryDocument::new_markdown("核心架构.md", long_content.clone());
+        let (id_a, rep_a) = vault.create_document("工作/架构", &doc_a).unwrap();
+        assert!(
+            rep_a.doc_pages_written >= 4,
+            "long doc should span multiple pages"
+        );
+
+        let doc_b = InMemoryDocument::new_markdown("日常笔记.md", "# 初始版本");
+        let (id_b, _) = vault.create_document("", &doc_b).unwrap();
+
+        // Snapshot raw disk bytes of Doc A's pages BEFORE editing Doc B.
+        let doc_a_pages = vault.get_doc_entry(id_a).unwrap().pages.clone();
+        let read_raw_disk_pages = |pages: &[u32]| -> Vec<Vec<u8>> {
+            let mut f = std::fs::File::open(&vault_path).unwrap();
+            pages
+                .iter()
+                .map(|&pid| {
+                    let mut buf = vec![0u8; VAULT_DISK_PAGE_LEN];
+                    f.seek(SeekFrom::Start(u64::from(pid) * VAULT_DISK_PAGE_LEN as u64))
+                        .unwrap();
+                    f.read_exact(&mut buf).unwrap();
+                    buf
+                })
+                .collect()
+        };
+        let doc_a_disk_before = read_raw_disk_pages(&doc_a_pages);
+
+        // 2. Update ONLY Doc B; verify Doc A's pages on disk are 100% untouched byte-for-byte!
+        let doc_b_v2 = InMemoryDocument::new_markdown("日常笔记.md", "# 修改后的版本 V2");
+        let rep_b = vault.update_document(id_b, &doc_b_v2, None).unwrap();
+        assert_eq!(rep_b.doc_pages_written, 1);
+
+        let doc_a_disk_after = read_raw_disk_pages(&doc_a_pages);
+        assert_eq!(
+            doc_a_disk_before, doc_a_disk_after,
+            "updating Doc B must NOT touch Doc A's pages on disk"
+        );
+
+        // Verify entire file is pure ASCII low-entropy text with zero plaintext/title leakage.
+        let inspection = PagedVault::inspect(&vault_path).unwrap();
+        assert!(inspection.shannon_entropy < 4.5);
+        let full_disk = std::fs::read_to_string(&vault_path).unwrap();
+        assert!(!full_disk.contains("INKVEIL"));
+        assert!(!full_disk.contains("核心架构"));
+        assert!(!full_disk.contains("我的机密知识库"));
+
+        // 3. Reopen from disk and verify both documents and folders.
+        drop(vault);
+        let mut reopened = PagedVault::open(&vault_path, "vault-pass-1").unwrap();
+        assert_eq!(reopened.name(), "我的机密知识库");
+        assert_eq!(reopened.docs().len(), 2);
+        assert_eq!(reopened.read_document(id_a).unwrap().content, long_content);
+        assert_eq!(
+            reopened.read_document(id_b).unwrap().content,
+            "# 修改后的版本 V2"
+        );
+
+        // 4. Delete Doc A and verify its pages return to free_pages & get reused on next create.
+        let total_before_del = reopened.total_pages();
+        reopened.delete_document(id_a).unwrap();
+        assert!(reopened.free_page_count() >= doc_a_pages.len());
+
+        let doc_c = InMemoryDocument::new_markdown("复用页测试", "# Reused");
+        let (id_c, _) = reopened.create_document("", &doc_c).unwrap();
+        assert_eq!(
+            reopened.total_pages(),
+            total_before_del,
+            "freed pages should be reused without growing file"
+        );
+
+        // 5. Simulate power-loss corruption of the active root slot -> fallback to standby root slot!
+        let doc_c_v2 = InMemoryDocument::new_markdown("复用页测试", "# Power-loss test");
+        reopened.update_document(id_c, &doc_c_v2, None).unwrap();
+        drop(reopened);
+
+        // Corrupt Page 0 (Root Slot A) completely with spaces; Vault must still open via Root Slot B!
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&vault_path)
+                .unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&vec![b' '; VAULT_DISK_PAGE_LEN]).unwrap();
+            f.sync_all().unwrap();
+        }
+        let mut recovered = PagedVault::open(&vault_path, "vault-pass-1").unwrap();
+        assert!(!recovered.docs().is_empty());
+
+        // 6. Change Vault master password and verify old password rejected & new password works.
+        recovered
+            .change_password("vault-pass-new", KdfParams::fast_for_test())
+            .unwrap();
+        drop(recovered);
+
+        assert!(PagedVault::open(&vault_path, "vault-pass-1").is_err());
+        let reopened_new = PagedVault::open(&vault_path, "vault-pass-new").unwrap();
+        assert_eq!(
+            reopened_new.read_document(id_b).unwrap().content,
+            "# 修改后的版本 V2"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

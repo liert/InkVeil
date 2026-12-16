@@ -48,17 +48,183 @@ fn reverse_lookup() -> &'static HashMap<&'static str, u8> {
     })
 }
 
-/// Derive a 13-byte whitening mask from the random 16-byte salt using BLAKE2b-512.
-/// This masks the v2 version & KDF parameter bytes so no static prefix pattern ever
-/// appears at the beginning of low-entropy containers.
-pub fn derive_header_mask(salt: &[u8; SALT_LEN]) -> [u8; 13] {
+/// Derive a 13-byte whitening mask from the random 16-byte salt using BLAKE2b-512
+/// with a domain separation tag.
+pub fn derive_header_mask_with_domain(domain: &[u8], salt: &[u8; SALT_LEN]) -> [u8; 13] {
     let mut hasher = Blake2b512::new();
-    hasher.update(b"inkveil-v2-header-mask");
+    hasher.update(domain);
     hasher.update(salt);
     let digest = hasher.finalize();
     let mut mask = [0u8; 13];
     mask.copy_from_slice(&digest[..13]);
     mask
+}
+
+/// Derive a 13-byte whitening mask for v2 single-file containers.
+pub fn derive_header_mask(salt: &[u8; SALT_LEN]) -> [u8; 13] {
+    derive_header_mask_with_domain(b"inkveil-v2-header-mask", salt)
+}
+
+/// Raw binary size of each encrypted Vault page before low-entropy encoding (4 KiB).
+pub const VAULT_RAW_PAGE_LEN: usize = 4096;
+
+/// Exact fixed on-disk byte size of each low-entropy Vault page (24 KiB).
+/// Allows variable-length natural English words inside each page while keeping
+/// exact `page_id * VAULT_DISK_PAGE_LEN` seek offsets for O(1) incremental writes.
+pub const VAULT_DISK_PAGE_LEN: usize = 24_576;
+
+/// Encode a fixed 4096-byte binary page into an exact 24,576-byte low-entropy ASCII page
+/// using variable-length English words plus natural English filler words to reach the exact
+/// slot size (zero magic markers, zero explicit end-of-page sentinel, Shannon entropy ~4.20).
+pub fn encode_fixed_page(raw: &[u8; VAULT_RAW_PAGE_LEN]) -> Result<Vec<u8>> {
+    let mut out = String::with_capacity(VAULT_DISK_PAGE_LEN);
+    let mut line_words = 0usize;
+    let mut para_lines = 0usize;
+    let mut word_idx = 0usize;
+
+    let push_word = |out: &mut String,
+                     word: &str,
+                     line_words: &mut usize,
+                     para_lines: &mut usize,
+                     word_idx: &mut usize| {
+        if *line_words > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+        *line_words += 1;
+        *word_idx += 1;
+
+        let target_line_len = 12 + ((*word_idx / 13) % 4);
+        if *line_words >= target_line_len {
+            out.push('.');
+            out.push('\n');
+            *line_words = 0;
+            *para_lines += 1;
+            if *para_lines >= 5 {
+                out.push('\n');
+                *para_lines = 0;
+            }
+        }
+    };
+
+    for &b in raw {
+        push_word(
+            &mut out,
+            WORDLIST[usize::from(b)],
+            &mut line_words,
+            &mut para_lines,
+            &mut word_idx,
+        );
+    }
+
+    // Pad remaining page capacity with random natural English filler words.
+    // The decoder stops after reading exactly VAULT_RAW_PAGE_LEN words, ignoring filler.
+    let mut rng_buf = [0u8; 256];
+    let mut rng_pos = rng_buf.len();
+
+    let next_rand_byte = |buf: &mut [u8; 256], pos: &mut usize| -> Result<u8> {
+        if *pos >= buf.len() {
+            getrandom::fill(buf)
+                .map_err(|e| InkVeilError::RandomGenerationFailed(e.to_string()))?;
+            *pos = 0;
+        }
+        let b = buf[*pos];
+        *pos += 1;
+        Ok(b)
+    };
+
+    // Keep adding normal filler words until we are within 14 bytes of the exact slot size.
+    while VAULT_DISK_PAGE_LEN.saturating_sub(out.len()) > 14 {
+        let rb = next_rand_byte(&mut rng_buf, &mut rng_pos)?;
+        let word = WORDLIST[usize::from(rb)];
+        let needed_if_wrap = (if line_words > 0 { 1 } else { 0 }) + word.len() + 3;
+        if out.len() + needed_if_wrap > VAULT_DISK_PAGE_LEN {
+            break;
+        }
+        push_word(
+            &mut out,
+            word,
+            &mut line_words,
+            &mut para_lines,
+            &mut word_idx,
+        );
+    }
+
+    // Close the final bytes cleanly to hit exact VAULT_DISK_PAGE_LEN (24,576 bytes).
+    let rem = VAULT_DISK_PAGE_LEN - out.len();
+    if rem > 0 {
+        if line_words > 0 {
+            // We are mid-line; finish cleanly with optional short word(s) + ".\n" or padding newlines.
+            match rem {
+                1 => out.push('\n'),
+                2 => out.push_str(".\n"),
+                3 => out.push_str(".\n\n"),
+                4 => out.push_str(".\n\n\n"),
+                5 => out.push_str(" a.\n\n"), // Note: 'a' is never decoded because it's past word 4096
+                6 => out.push_str(" the.\n"),
+                7 => out.push_str(" that.\n"),
+                8 => out.push_str(" the.\n\n\n"),
+                9 => out.push_str(" the it.\n"),
+                10 => out.push_str(" and for.\n"),
+                11 => out.push_str(" that was.\n"),
+                12 => out.push_str(" with that.\n"),
+                13 => out.push_str(" and for is.\n"),
+                14 => out.push_str(" that with a.\n"),
+                _ => unreachable!("remaining bytes bounded to <= 14"),
+            }
+        } else {
+            // We are at the start of a fresh line (previous char was '\n').
+            match rem {
+                1 => out.push('\n'),
+                2 => out.push_str("\n\n"),
+                3 => out.push_str("\n\n\n"),
+                4 => out.push_str("ok.\n"),
+                5 => out.push_str("the.\n"),
+                6 => out.push_str("that.\n"),
+                7 => out.push_str("the a.\n"),
+                8 => out.push_str("the is.\n"),
+                9 => out.push_str("the and.\n"),
+                10 => out.push_str("that and.\n"),
+                11 => out.push_str("that with.\n"),
+                12 => out.push_str("the and it.\n"),
+                13 => out.push_str("the and for.\n"),
+                14 => out.push_str("that and for.\n"),
+                _ => unreachable!("remaining bytes bounded to <= 14"),
+            }
+        }
+    }
+
+    debug_assert_eq!(out.len(), VAULT_DISK_PAGE_LEN);
+    Ok(out.into_bytes())
+}
+
+/// Decode the first `VAULT_RAW_PAGE_LEN` (4096) bytes from a fixed 24,576-byte low-entropy page,
+/// automatically ignoring all natural-English filler words at the end of the page.
+pub fn decode_fixed_page(disk_page: &[u8]) -> Result<[u8; VAULT_RAW_PAGE_LEN]> {
+    if disk_page.len() != VAULT_DISK_PAGE_LEN {
+        return Err(InkVeilError::CorruptedContainer);
+    }
+    let text = std::str::from_utf8(disk_page).map_err(|_| InkVeilError::InvalidMagic)?;
+    let map = reverse_lookup();
+    let mut raw = [0u8; VAULT_RAW_PAGE_LEN];
+    let mut count = 0usize;
+
+    for raw_token in text.split_whitespace() {
+        let token = raw_token.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'));
+        if token.is_empty() {
+            continue;
+        }
+        let Some(&byte) = map.get(token) else {
+            return Err(InkVeilError::InvalidMagic);
+        };
+        raw[count] = byte;
+        count += 1;
+        if count == VAULT_RAW_PAGE_LEN {
+            return Ok(raw);
+        }
+    }
+
+    Err(InkVeilError::CorruptedContainer)
 }
 
 /// Bijectively encode raw container bytes into low-entropy ASCII prose (~4.2 bits/byte).
