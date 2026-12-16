@@ -75,7 +75,7 @@ mod tests {
     fn round_trip_v2_all_languages_and_auto_detect() {
         let doc = InMemoryDocument::new_markdown(
             "多语言编码测试",
-            "# Multi-Language Low-Entropy Test\n\n".repeat(12) + "机密正文仅在内存中解密。\n",
+            "# Multi-Language Low-Entropy Test\n\n".repeat(12) + "加密正文仅在内存中解密。\n",
         );
         for lang in EncodingLanguage::ALL {
             let encrypted = encrypt_document_with_options(
@@ -90,7 +90,7 @@ mod tests {
             let text = std::str::from_utf8(&encrypted).expect("v2 output must be valid UTF-8");
             assert!(!text.contains("INKVEIL"));
             assert!(!text.contains("多语言编码测试"));
-            assert!(!text.contains("机密正文仅在内存中解密"));
+            assert!(!text.contains("加密正文仅在内存中解密"));
 
             let header = ContainerHeader::parse(&encrypted).unwrap();
             assert_eq!(header.format, ContainerFormat::LowEntropyV2);
@@ -151,7 +151,7 @@ mod tests {
         .unwrap();
         assert_eq!(vault.language(), EncodingLanguage::Chinese);
 
-        let doc = InMemoryDocument::new_markdown("秘密计划", "# 中文编码库测试\n\n正文内容。");
+        let doc = InMemoryDocument::new_markdown("项目笔记", "# 中文编码库测试\n\n正文内容。");
         let (doc_id, _) = vault.create_document("归档", &doc).unwrap();
         drop(vault);
 
@@ -198,7 +198,7 @@ mod tests {
     #[test]
     fn round_trip_low_entropy_v2_has_natural_text_entropy_and_no_magic() {
         let doc = InMemoryDocument::new_markdown(
-            "机密笔记",
+            "加密笔记",
             "# InkVeil 墨隐\n\n".repeat(40)
                 + "这是一段**仅在内存中解密**的低熵隐蔽加密 Markdown 内容。\n",
         );
@@ -209,7 +209,7 @@ mod tests {
         let text = std::str::from_utf8(&encrypted).expect("v2 container must be valid UTF-8/ASCII");
         assert!(text.is_ascii());
         assert!(!text.contains("INKVEIL"));
-        assert!(!text.contains("机密笔记"));
+        assert!(!text.contains("加密笔记"));
         assert!(!text.contains("仅在内存中解密"));
 
         // Shannon entropy must stay well below typical encrypted-file thresholds (~4.2 bits/byte).
@@ -352,8 +352,8 @@ mod tests {
         locked.wipe();
         assert_eq!(locked.as_bytes(), &[0u8; 32]);
 
-        let mut locked_text = LockedUtf8::from_string("机密正文测试".to_string());
-        assert_eq!(locked_text.as_str(), "机密正文测试");
+        let mut locked_text = LockedUtf8::from_string("锁页正文测试".to_string());
+        assert_eq!(locked_text.as_str(), "锁页正文测试");
         locked_text.wipe();
         assert!(locked_text.as_str().bytes().all(|b| b == 0));
     }
@@ -388,7 +388,7 @@ mod tests {
         // 1. Create Vault & add folders + multi-page doc A + small doc B.
         let mut vault = PagedVault::create(
             &vault_path,
-            "我的机密知识库",
+            "我的加密知识库",
             "vault-pass-1",
             KdfParams::fast_for_test(),
         )
@@ -396,7 +396,7 @@ mod tests {
         vault.create_folder("工作/架构").unwrap();
 
         let long_content = "# 超长设计文档\n\n".to_string()
-            + &"这是一段跨越多个加密数据页的机密 Markdown 内容。".repeat(300);
+            + &"这是一段跨越多个加密数据页的加密 Markdown 内容。".repeat(300);
         let doc_a = InMemoryDocument::new_markdown("核心架构.md", long_content.clone());
         let (id_a, rep_a) = vault.create_document("工作/架构", &doc_a).unwrap();
         assert!(
@@ -441,12 +441,12 @@ mod tests {
         let full_disk = std::fs::read_to_string(&vault_path).unwrap();
         assert!(!full_disk.contains("INKVEIL"));
         assert!(!full_disk.contains("核心架构"));
-        assert!(!full_disk.contains("我的机密知识库"));
+        assert!(!full_disk.contains("我的加密知识库"));
 
         // 3. Reopen from disk and verify both documents and folders.
         drop(vault);
         let mut reopened = PagedVault::open(&vault_path, "vault-pass-1").unwrap();
-        assert_eq!(reopened.name(), "我的机密知识库");
+        assert_eq!(reopened.name(), "我的加密知识库");
         assert_eq!(reopened.docs().len(), 2);
         assert_eq!(reopened.read_document(id_a).unwrap().content, long_content);
         assert_eq!(

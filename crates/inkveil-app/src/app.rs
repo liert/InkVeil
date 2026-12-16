@@ -13,7 +13,10 @@ use inkveil_core::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::fonts::configure_fonts;
-use crate::markdown::{TocItem, extract_toc, prepare_markdown_for_render};
+use crate::markdown::{
+    DocSearchMatch, MarkdownBlock, TocItem, find_document_matches, has_reference_link_definitions,
+    parse_markdown_structure, prepare_markdown_for_render,
+};
 use crate::protect::{CaptureProtectionStatus, set_capture_protection};
 use crate::theme::{ThemeMode, apply_theme};
 
@@ -65,9 +68,26 @@ impl AutoLockPreset {
     }
 }
 
+/// Deferred user action awaiting confirmation when the current document has unsaved edits.
+#[derive(Debug, Clone)]
+enum PendingAction {
+    SwitchVaultDoc(u64),
+    ManualLock,
+    OpenDialog,
+    CreateNew,
+    CreateVault,
+    ImportMarkdown,
+    OpenPath(PathBuf),
+    CloseWindow,
+}
+
 /// Active dialog/modal state.
 enum ModalState {
     None,
+    /// Prompt to confirm saving or discarding unsaved in-memory edits before proceeding.
+    ConfirmUnsaved {
+        action: PendingAction,
+    },
     /// Prompt for password to unlock a selected single file (v1/v2) or paged Vault (v3).
     Unlock {
         path: PathBuf,
@@ -134,6 +154,7 @@ impl ModalState {
     fn clear_secrets(&mut self) {
         match self {
             ModalState::None
+            | ModalState::ConfirmUnsaved { .. }
             | ModalState::VaultNewDoc { .. }
             | ModalState::VaultNewFolder { .. } => {}
             ModalState::Unlock { password, .. } => password.zeroize(),
@@ -172,29 +193,41 @@ struct LoadedDocView {
     document: InMemoryDocument,
     render_markdown: LockedUtf8,
     toc: Vec<TocItem>,
+    blocks: Vec<MarkdownBlock>,
+    use_single_pass_render: bool,
+    pending_scroll_block: Option<(usize, Align)>,
+    pending_scroll_line: Option<usize>,
     dirty: bool,
     view_mode: ViewMode,
 }
 
 impl LoadedDocView {
     fn new(document: InMemoryDocument) -> Self {
-        let toc = extract_toc(&document.content);
-        let render_markdown =
-            LockedUtf8::from_string(prepare_markdown_for_render(&document.content));
+        let prepared = prepare_markdown_for_render(&document.content);
+        let (toc, blocks) = parse_markdown_structure(&prepared);
+        let use_single_pass_render = has_reference_link_definitions(&prepared);
+        let render_markdown = LockedUtf8::from_string(prepared);
         Self {
             document,
             render_markdown,
             toc,
+            blocks,
+            use_single_pass_render,
+            pending_scroll_block: None,
+            pending_scroll_line: None,
             dirty: false,
             view_mode: ViewMode::Rendered,
         }
     }
 
     fn refresh_derived(&mut self) {
-        self.toc = extract_toc(&self.document.content);
+        let prepared = prepare_markdown_for_render(&self.document.content);
+        let (toc, blocks) = parse_markdown_structure(&prepared);
+        self.toc = toc;
+        self.blocks = blocks;
+        self.use_single_pass_render = has_reference_link_definitions(&prepared);
         self.render_markdown.wipe();
-        self.render_markdown =
-            LockedUtf8::from_string(prepare_markdown_for_render(&self.document.content));
+        self.render_markdown = LockedUtf8::from_string(prepared);
     }
 
     fn wipe(&mut self) {
@@ -204,6 +237,9 @@ impl LoadedDocView {
             item.text.zeroize();
         }
         self.toc.clear();
+        self.blocks.clear();
+        self.pending_scroll_block = None;
+        self.pending_scroll_line = None;
     }
 }
 
@@ -352,6 +388,15 @@ pub struct InkVeilApp {
     anti_capture_dirty: bool,
     capture_status: CaptureProtectionStatus,
     last_activity: Instant,
+    /// Pure in-memory Vault sidebar title/folder filter (zeroized on lock/drop).
+    vault_filter: Zeroizing<String>,
+    /// Pure in-memory document search state (`Ctrl+F`, zeroized on lock/switch/close).
+    doc_search_open: bool,
+    doc_search_query: Zeroizing<String>,
+    doc_search_matches: Vec<DocSearchMatch>,
+    doc_search_idx: usize,
+    doc_search_focus_req: bool,
+    allow_window_close: bool,
 }
 
 impl InkVeilApp {
@@ -386,6 +431,13 @@ impl InkVeilApp {
             anti_capture_dirty: false,
             capture_status,
             last_activity: Instant::now(),
+            vault_filter: Zeroizing::new(String::new()),
+            doc_search_open: false,
+            doc_search_query: Zeroizing::new(String::new()),
+            doc_search_matches: Vec::new(),
+            doc_search_idx: 0,
+            doc_search_focus_req: false,
+            allow_window_close: false,
         };
 
         if let Some(path) = initial_file {
@@ -395,11 +447,103 @@ impl InkVeilApp {
         app
     }
 
+    fn clear_search_state(&mut self) {
+        self.doc_search_query.zeroize();
+        for m in &mut self.doc_search_matches {
+            m.snippet.zeroize();
+        }
+        self.doc_search_matches.clear();
+        self.doc_search_idx = 0;
+        self.doc_search_open = false;
+        self.doc_search_focus_req = false;
+    }
+
+    fn refresh_doc_search_matches(&mut self) {
+        for m in &mut self.doc_search_matches {
+            m.snippet.zeroize();
+        }
+        self.doc_search_matches.clear();
+        if let Some(view) = self.session.as_ref().and_then(|s| s.active_view()) {
+            self.doc_search_matches =
+                find_document_matches(&view.document.content, &self.doc_search_query);
+        }
+        if self.doc_search_matches.is_empty()
+            || self.doc_search_idx >= self.doc_search_matches.len()
+        {
+            self.doc_search_idx = 0;
+        }
+    }
+
+    fn jump_to_current_search_match(&mut self) {
+        let Some(m) = self.doc_search_matches.get(self.doc_search_idx) else {
+            return;
+        };
+        let target_line = m.line;
+        if let Some(view) = self.session.as_mut().and_then(|s| s.active_view_mut()) {
+            view.pending_scroll_line = Some(target_line);
+            if !view.blocks.is_empty() {
+                let block_idx = view
+                    .blocks
+                    .iter()
+                    .position(|b| b.start_line <= target_line && target_line <= b.end_line)
+                    .or_else(|| view.blocks.iter().position(|b| b.start_line >= target_line))
+                    .unwrap_or(view.blocks.len() - 1);
+                view.pending_scroll_block = Some((block_idx, Align::Center));
+            }
+        }
+    }
+
+    fn jump_to_toc_item(&mut self, toc_idx: usize) {
+        if let Some(view) = self.session.as_mut().and_then(|s| s.active_view_mut())
+            && let Some(item) = view.toc.get(toc_idx).cloned()
+        {
+            view.pending_scroll_line = Some(item.line);
+            if item.block_index < view.blocks.len() {
+                view.pending_scroll_block = Some((item.block_index, Align::TOP));
+            }
+        }
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|s| s.active_view())
+            .is_some_and(|v| v.dirty)
+    }
+
+    fn request_action_with_unsaved_guard(&mut self, action: PendingAction, ctx: &egui::Context) {
+        if self.has_unsaved_changes() {
+            self.modal.clear_secrets();
+            self.modal = ModalState::ConfirmUnsaved { action };
+        } else {
+            self.execute_pending_action(action, ctx);
+        }
+    }
+
+    fn execute_pending_action(&mut self, action: PendingAction, ctx: &egui::Context) {
+        match action {
+            PendingAction::SwitchVaultDoc(doc_id) => self.select_vault_doc(doc_id),
+            PendingAction::ManualLock => self.lock_and_wipe_memory(),
+            PendingAction::OpenDialog => self.open_encrypted_dialog(),
+            PendingAction::CreateNew => self.begin_create_new(),
+            PendingAction::CreateVault => self.begin_create_vault(),
+            PendingAction::ImportMarkdown => self.import_markdown_dialog(),
+            PendingAction::OpenPath(path) => self.handle_selected_path(path),
+            PendingAction::CloseWindow => {
+                self.lock_and_wipe_memory();
+                self.allow_window_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
     /// Immediately wipe all decrypted content, Vault index, RAM-locked keys, and caches.
     pub fn lock_and_wipe_memory_with_reason(&mut self, reason: &str) {
         if let Some(mut session) = self.session.take() {
             session.wipe();
         }
+        self.vault_filter.zeroize();
+        self.clear_search_state();
         self.modal.clear_secrets();
         self.modal = ModalState::None;
         self.md_cache = CommonMarkCache::default();
@@ -411,7 +555,8 @@ impl InkVeilApp {
     }
 
     /// Save currently modified document (either single file or localized CoW Vault pages).
-    fn save_current_document(&mut self) {
+    /// Returns `true` if saved cleanly or nothing needed saving.
+    fn save_current_document(&mut self) -> bool {
         match &mut self.session {
             Some(ActiveSession::SingleFile(s)) => {
                 match save_encrypted_file_with_session(
@@ -429,15 +574,17 @@ impl InkVeilApp {
                             ),
                             false,
                         ));
+                        true
                     }
                     Err(e) => {
                         self.status_banner = Some((format!("加密保存失败: {e}"), true));
+                        false
                     }
                 }
             }
             Some(ActiveSession::Vault(v)) => {
                 let Some(active) = &mut v.active_doc else {
-                    return;
+                    return true;
                 };
                 let doc_id = active.doc_id;
                 let folder = active.folder.clone();
@@ -455,13 +602,15 @@ impl InkVeilApp {
                             ),
                             false,
                         ));
+                        true
                     }
                     Err(e) => {
                         self.status_banner = Some((format!("加密库保存失败: {e}"), true));
+                        false
                     }
                 }
             }
-            None => {}
+            None => true,
         }
     }
 
@@ -485,6 +634,7 @@ impl InkVeilApp {
                     view: LoadedDocView::new(doc),
                 });
                 v.pending_delete_id = None;
+                self.clear_search_state();
                 self.status_banner = Some((
                     format!(
                         "已按需解密文档「{}」（占 {} 页，前一篇明文已清零）",
@@ -746,7 +896,7 @@ impl InkVeilApp {
     fn begin_create_vault(&mut self) {
         self.modal.clear_secrets();
         self.modal = ModalState::CreateVault {
-            vault_name: "我的机密知识库".to_string(),
+            vault_name: "我的加密知识库".to_string(),
             output_path: None,
             language: EncodingLanguage::default(),
             password: Zeroizing::new(String::new()),
@@ -798,7 +948,7 @@ impl InkVeilApp {
                 .collect()
         });
         if let Some(first) = dropped.into_iter().next() {
-            self.handle_selected_path(first);
+            self.request_action_with_unsaved_guard(PendingAction::OpenPath(first), ctx);
         }
     }
 
@@ -810,6 +960,7 @@ impl InkVeilApp {
             import_md: bool,
             create_single: bool,
             set_view_mode: Option<ViewMode>,
+            toggle_search: bool,
             save: bool,
             change_pw: bool,
             lock: bool,
@@ -817,6 +968,7 @@ impl InkVeilApp {
         }
 
         let has_session = self.session.is_some();
+        let search_open = self.doc_search_open;
         let active_doc_state = self
             .session
             .as_ref()
@@ -873,6 +1025,13 @@ impl InkVeilApp {
                         .clicked()
                     {
                         acts.set_view_mode = Some(ViewMode::EditInMemory);
+                    }
+                    if ui
+                        .selectable_label(search_open, "🔍 查找")
+                        .on_hover_text("在当前文档内查找关键词 (Ctrl+F)")
+                        .clicked()
+                    {
+                        acts.toggle_search = true;
                     }
 
                     if dirty
@@ -945,6 +1104,7 @@ impl InkVeilApp {
                 }
             });
 
+        let ctx = ui.ctx().clone();
         if let Some(new_mode) = acts.set_view_mode
             && let Some(session) = &mut self.session
             && let Some(view) = session.active_view_mut()
@@ -954,32 +1114,41 @@ impl InkVeilApp {
             }
             view.view_mode = new_mode;
         }
+        if acts.toggle_search {
+            if self.doc_search_open {
+                self.clear_search_state();
+            } else {
+                self.doc_search_open = true;
+                self.doc_search_focus_req = true;
+                self.refresh_doc_search_matches();
+            }
+        }
         if acts.open {
-            self.open_encrypted_dialog();
+            self.request_action_with_unsaved_guard(PendingAction::OpenDialog, &ctx);
         }
         if acts.create_vault {
-            self.begin_create_vault();
+            self.request_action_with_unsaved_guard(PendingAction::CreateVault, &ctx);
         }
         if acts.import_md {
-            self.import_markdown_dialog();
+            self.request_action_with_unsaved_guard(PendingAction::ImportMarkdown, &ctx);
         }
         if acts.create_single {
-            self.begin_create_new();
+            self.request_action_with_unsaved_guard(PendingAction::CreateNew, &ctx);
         }
         if acts.convert_low_entropy {
             if let Some(ActiveSession::SingleFile(s)) = &mut self.session {
                 s.session_key.set_format(ContainerFormat::LowEntropyV2);
             }
-            self.save_current_document();
+            let _ = self.save_current_document();
         }
         if acts.save {
-            self.save_current_document();
+            let _ = self.save_current_document();
         }
         if acts.change_pw {
             self.begin_change_password();
         }
         if acts.lock {
-            self.lock_and_wipe_memory();
+            self.request_action_with_unsaved_guard(PendingAction::ManualLock, &ctx);
         }
     }
 
@@ -1270,6 +1439,7 @@ impl InkVeilApp {
         let mut request_new_doc_folder: Option<String> = None;
         let mut request_new_folder = false;
         let mut request_import_md = false;
+        let mut clicked_toc_idx: Option<usize> = None;
 
         let is_vault = matches!(self.session, Some(ActiveSession::Vault(_)));
         let default_width = if is_vault { 270.0 } else { 220.0 };
@@ -1288,9 +1458,9 @@ impl InkVeilApp {
             .show(ui, |ui| match &mut self.session {
                 Some(ActiveSession::SingleFile(s)) => {
                     ui.label(RichText::new(&s.view.document.title).strong().size(15.0));
-                    ui.label(RichText::new("文档大纲 (TOC)").small().weak());
+                    ui.label(RichText::new("文档大纲 (点击跳转)").small().weak());
                     ui.separator();
-                    render_toc_list(ui, &s.view.toc);
+                    clicked_toc_idx = render_toc_list(ui, &s.view.toc);
                 }
                 Some(ActiveSession::Vault(v)) => {
                     ui.label(
@@ -1329,35 +1499,73 @@ impl InkVeilApp {
                             request_import_md = true;
                         }
                     });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let avail = (ui.available_width()
+                            - if self.vault_filter.is_empty() {
+                                0.0
+                            } else {
+                                24.0
+                            })
+                        .max(80.0);
+                        ui.add(
+                            TextEdit::singleline(&mut *self.vault_filter)
+                                .hint_text("🔍 筛选标题或目录...")
+                                .desired_width(avail),
+                        );
+                        if !self.vault_filter.is_empty()
+                            && ui.small_button("×").on_hover_text("清空筛选").clicked()
+                        {
+                            self.vault_filter.zeroize();
+                        }
+                    });
                     ui.separator();
+
+                    let filter_lower = self.vault_filter.trim().to_lowercase();
+                    let is_filtering = !filter_lower.is_empty();
 
                     // Group documents by virtual folder (all stored encrypted inside Vault index).
                     let mut grouped: BTreeMap<String, Vec<(u64, String, usize)>> = BTreeMap::new();
-                    for folder in v.vault.folders() {
-                        grouped.entry(folder.clone()).or_default();
+                    if !is_filtering {
+                        for folder in v.vault.folders() {
+                            grouped.entry(folder.clone()).or_default();
+                        }
                     }
                     for entry in v.vault.docs() {
+                        if is_filtering {
+                            let title_hit = entry.title.to_lowercase().contains(&filter_lower);
+                            let folder_hit = entry.folder.to_lowercase().contains(&filter_lower);
+                            if !title_hit && !folder_hit {
+                                continue;
+                            }
+                        }
                         grouped.entry(entry.folder.clone()).or_default().push((
                             entry.id,
                             entry.title.clone(),
                             entry.pages.len(),
                         ));
                     }
+                    if is_filtering {
+                        for folder in v.vault.folders() {
+                            if folder.to_lowercase().contains(&filter_lower) {
+                                grouped.entry(folder.clone()).or_default();
+                            }
+                        }
+                    }
 
                     let active_id = v.active_doc.as_ref().map(|d| d.doc_id);
-                    let tree_height = (ui.available_height() * 0.62).max(160.0);
+                    let tree_height = (ui.available_height() * 0.58).max(150.0);
                     ScrollArea::vertical()
                         .id_salt("vault_tree_scroll")
                         .max_height(tree_height)
                         .show(ui, |ui| {
                             if grouped.is_empty() {
-                                ui.label(
-                                    RichText::new(
-                                        "加密库为空，点击上方「+ 文档」或「📥 导入」开始使用",
-                                    )
-                                    .small()
-                                    .weak(),
-                                );
+                                let hint = if is_filtering {
+                                    "没有匹配当前筛选条件的文档或目录"
+                                } else {
+                                    "加密库为空，点击上方「+ 文档」或「📥 导入」开始使用"
+                                };
+                                ui.label(RichText::new(hint).small().weak());
                             }
 
                             // Root-level documents first
@@ -1407,9 +1615,9 @@ impl InkVeilApp {
                         });
 
                     ui.separator();
-                    ui.label(RichText::new("📑 当前文档大纲 (TOC)").small().weak());
+                    ui.label(RichText::new("📑 当前文档大纲 (点击跳转)").small().weak());
                     if let Some(active) = &v.active_doc {
-                        render_toc_list(ui, &active.view.toc);
+                        clicked_toc_idx = render_toc_list(ui, &active.view.toc);
                     } else {
                         ui.label(RichText::new("未选择文档").small().weak());
                     }
@@ -1417,8 +1625,19 @@ impl InkVeilApp {
                 None => {}
             });
 
+        let ctx = ui.ctx().clone();
+        if let Some(toc_idx) = clicked_toc_idx {
+            self.jump_to_toc_item(toc_idx);
+        }
         if let Some(doc_id) = select_doc_id {
-            self.select_vault_doc(doc_id);
+            let already_active = matches!(
+                &self.session,
+                Some(ActiveSession::Vault(v))
+                    if v.active_doc.as_ref().is_some_and(|d| d.doc_id == doc_id)
+            );
+            if !already_active {
+                self.request_action_with_unsaved_guard(PendingAction::SwitchVaultDoc(doc_id), &ctx);
+            }
         }
         if let Some(doc_id) = delete_doc_id
             && let Some(ActiveSession::Vault(v)) = &mut self.session
@@ -1490,23 +1709,50 @@ impl InkVeilApp {
                     return;
                 }
 
+                let has_active_doc = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.active_view())
+                    .is_some();
+
+                if has_active_doc && self.doc_search_open {
+                    self.render_doc_search_bar(ui);
+                    ui.add_space(6.0);
+                }
+
+                let active_match_line = if self.doc_search_open {
+                    self.doc_search_matches
+                        .get(self.doc_search_idx)
+                        .map(|m| m.line)
+                } else {
+                    None
+                };
+
+                let mut edited_content = false;
                 match &mut self.session {
                     Some(ActiveSession::SingleFile(s)) => {
                         if block_copy {
                             ui.style_mut().interaction.selectable_labels = false;
                         }
-                        render_doc_view(ui, &mut self.md_cache, &mut s.view, None);
+                        edited_content = render_doc_view(
+                            ui,
+                            &mut self.md_cache,
+                            &mut s.view,
+                            None,
+                            active_match_line,
+                        );
                     }
                     Some(ActiveSession::Vault(v)) => {
                         if block_copy {
                             ui.style_mut().interaction.selectable_labels = false;
                         }
                         if let Some(active) = &mut v.active_doc {
-                            render_doc_view(
+                            edited_content = render_doc_view(
                                 ui,
                                 &mut self.md_cache,
                                 &mut active.view,
                                 Some(&mut active.folder),
+                                active_match_line,
                             );
                         } else {
                             ui.vertical_centered(|ui| {
@@ -1537,7 +1783,124 @@ impl InkVeilApp {
                         self.render_welcome_screen(ui);
                     }
                 }
+
+                if edited_content && self.doc_search_open {
+                    self.refresh_doc_search_matches();
+                }
             });
+    }
+
+    fn render_doc_search_bar(&mut self, ui: &mut egui::Ui) {
+        let mut query_changed = false;
+        let mut go_next = false;
+        let mut go_prev = false;
+        let mut close_req = false;
+
+        Frame::new()
+            .fill(ui.visuals().window_fill)
+            .corner_radius(6.0)
+            .inner_margin(Margin::symmetric(10, 6))
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("🔍").strong());
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut *self.doc_search_query)
+                            .hint_text(
+                                "输入关键词查找（Enter 下一个 · Shift+Enter 上一个 · Esc 关闭）",
+                            )
+                            .desired_width(240.0),
+                    );
+                    if self.doc_search_focus_req {
+                        resp.request_focus();
+                        self.doc_search_focus_req = false;
+                    }
+                    if resp.changed() {
+                        query_changed = true;
+                    }
+                    if (resp.has_focus() || resp.lost_focus())
+                        && ui.input(|i| i.key_pressed(Key::Enter))
+                    {
+                        if ui.input(|i| i.modifiers.shift) {
+                            go_prev = true;
+                        } else {
+                            go_next = true;
+                        }
+                        resp.request_focus();
+                    }
+
+                    let total = self.doc_search_matches.len();
+                    let counter = if self.doc_search_query.trim().is_empty() {
+                        "输入搜索词".to_string()
+                    } else if total == 0 {
+                        "0 / 0（无匹配）".to_string()
+                    } else {
+                        format!("{} / {}", self.doc_search_idx + 1, total)
+                    };
+                    let counter_color = if !self.doc_search_query.trim().is_empty() && total == 0 {
+                        Color32::from_rgb(248, 113, 113)
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    ui.label(RichText::new(counter).small().color(counter_color));
+
+                    if ui
+                        .add_enabled(total > 0, egui::Button::new("⬆").small())
+                        .on_hover_text("上一处 (Shift+Enter)")
+                        .clicked()
+                    {
+                        go_prev = true;
+                    }
+                    if ui
+                        .add_enabled(total > 0, egui::Button::new("⬇").small())
+                        .on_hover_text("下一处 (Enter)")
+                        .clicked()
+                    {
+                        go_next = true;
+                    }
+
+                    if let Some(cur) = self.doc_search_matches.get(self.doc_search_idx) {
+                        ui.separator();
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("第 {} 行: {}", cur.line, cur.snippet))
+                                    .small()
+                                    .weak(),
+                            )
+                            .truncate(),
+                        );
+                    }
+
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("关闭查找并清零搜索词 (Esc)")
+                        .clicked()
+                    {
+                        close_req = true;
+                    }
+                });
+            });
+
+        if query_changed {
+            self.doc_search_idx = 0;
+            self.refresh_doc_search_matches();
+            if !self.doc_search_matches.is_empty() {
+                self.jump_to_current_search_match();
+            }
+        } else if go_next && !self.doc_search_matches.is_empty() {
+            self.doc_search_idx = (self.doc_search_idx + 1) % self.doc_search_matches.len();
+            self.jump_to_current_search_match();
+        } else if go_prev && !self.doc_search_matches.is_empty() {
+            self.doc_search_idx = if self.doc_search_idx == 0 {
+                self.doc_search_matches.len() - 1
+            } else {
+                self.doc_search_idx - 1
+            };
+            self.jump_to_current_search_match();
+        }
+        if close_req {
+            self.clear_search_state();
+        }
     }
 
     fn render_welcome_screen(&mut self, ui: &mut egui::Ui) {
@@ -1611,6 +1974,8 @@ impl InkVeilApp {
         enum ModalAction {
             None,
             Close,
+            SaveAndRun(PendingAction),
+            DiscardAndRun(PendingAction),
             UnlockSingleOk(PathBuf, InMemoryDocument, SessionKey),
             UnlockVaultOk(PagedVault),
             ImportOk(PathBuf),
@@ -1626,6 +1991,48 @@ impl InkVeilApp {
 
         match &mut self.modal {
             ModalState::None => {}
+            ModalState::ConfirmUnsaved { action: pending } => {
+                let pending_clone = pending.clone();
+                egui::Window::new("⚠ 当前文档有未保存的修改")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(430.0)
+                    .max_width(430.0)
+                    .show(ctx, |ui| {
+                        ui.label("继续当前操作将离开并清零当前编辑中的内存内容。");
+                        ui.label(
+                            RichText::new("建议先加密保存，避免误操作丢失未保存的修改。")
+                                .small()
+                                .weak(),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(
+                                    RichText::new("💾 保存并继续")
+                                        .strong()
+                                        .color(Color32::from_rgb(34, 197, 94)),
+                                )
+                                .clicked()
+                            {
+                                action = ModalAction::SaveAndRun(pending_clone.clone());
+                            }
+                            if ui
+                                .button(
+                                    RichText::new("丢弃修改并继续")
+                                        .color(Color32::from_rgb(248, 113, 113)),
+                                )
+                                .clicked()
+                            {
+                                action = ModalAction::DiscardAndRun(pending_clone);
+                            }
+                            if ui.button("取消").clicked() {
+                                action = ModalAction::Close;
+                            }
+                        });
+                    });
+            }
             ModalState::Unlock {
                 path,
                 is_vault,
@@ -2287,10 +2694,22 @@ impl InkVeilApp {
                 self.modal.clear_secrets();
                 self.modal = ModalState::None;
             }
+            ModalAction::SaveAndRun(pending) => {
+                self.modal = ModalState::None;
+                if self.save_current_document() {
+                    self.execute_pending_action(pending, ctx);
+                }
+            }
+            ModalAction::DiscardAndRun(pending) => {
+                self.modal = ModalState::None;
+                self.execute_pending_action(pending, ctx);
+            }
             ModalAction::UnlockSingleOk(path, doc, session_key) => {
                 if let Some(mut old) = self.session.take() {
                     old.wipe();
                 }
+                self.vault_filter.zeroize();
+                self.clear_search_state();
                 self.md_cache = CommonMarkCache::default();
                 let locked_msg = if session_key.is_memory_locked() {
                     "物理锁页已启用"
@@ -2313,6 +2732,8 @@ impl InkVeilApp {
                 if let Some(mut old) = self.session.take() {
                     old.wipe();
                 }
+                self.vault_filter.zeroize();
+                self.clear_search_state();
                 self.md_cache = CommonMarkCache::default();
                 let first_doc_id = vault.docs().first().map(|d| d.id);
                 let msg = format!(
@@ -2341,6 +2762,8 @@ impl InkVeilApp {
                 if let Some(mut old) = self.session.take() {
                     old.wipe();
                 }
+                self.vault_filter.zeroize();
+                self.clear_search_state();
                 self.md_cache = CommonMarkCache::default();
                 let mut single = SingleFileSession::new(path.clone(), doc, session_key);
                 single.view.view_mode = ViewMode::EditInMemory;
@@ -2359,6 +2782,8 @@ impl InkVeilApp {
                 if let Some(mut old) = self.session.take() {
                     old.wipe();
                 }
+                self.vault_filter.zeroize();
+                self.clear_search_state();
                 self.md_cache = CommonMarkCache::default();
                 let msg = format!(
                     "已创建单文件分页低熵加密库「{}」: {}",
@@ -2473,15 +2898,16 @@ fn render_vault_doc_row(
     });
 }
 
-fn render_toc_list(ui: &mut egui::Ui, toc: &[TocItem]) {
+fn render_toc_list(ui: &mut egui::Ui, toc: &[TocItem]) -> Option<usize> {
     if toc.is_empty() {
         ui.label(RichText::new("当前文档没有 Markdown 标题").small().weak());
-        return;
+        return None;
     }
+    let mut clicked = None;
     ScrollArea::vertical()
         .id_salt("doc_toc_scroll")
         .show(ui, |ui| {
-            for item in toc {
+            for (idx, item) in toc.iter().enumerate() {
                 let indent = f32::from(item.level.saturating_sub(1)) * 12.0;
                 ui.horizontal(|ui| {
                     ui.add_space(indent);
@@ -2490,10 +2916,17 @@ fn render_toc_list(ui: &mut egui::Ui, toc: &[TocItem]) {
                     } else {
                         RichText::new(&item.text)
                     };
-                    ui.label(text);
+                    if ui
+                        .selectable_label(false, text)
+                        .on_hover_text(format!("点击跳转至第 {} 行", item.line))
+                        .clicked()
+                    {
+                        clicked = Some(idx);
+                    }
                 });
             }
         });
+    clicked
 }
 
 fn render_doc_view(
@@ -2501,28 +2934,88 @@ fn render_doc_view(
     md_cache: &mut CommonMarkCache,
     view: &mut LoadedDocView,
     vault_folder: Option<&mut String>,
-) {
+    active_match_line: Option<usize>,
+) -> bool {
+    let mut content_edited = false;
     match view.view_mode {
         ViewMode::Rendered => {
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_max_width(880.0);
-                    CommonMarkViewer::new().show(ui, md_cache, view.render_markdown.as_str());
-                });
+            let total_lines = view.document.content.lines().count().max(1);
+            let mut scroll = ScrollArea::vertical()
+                .id_salt("doc_rendered_scroll")
+                .auto_shrink([false, false]);
+
+            if view.use_single_pass_render
+                && let Some(target_line) = view.pending_scroll_line.take()
+            {
+                let row_h = ui.text_style_height(&egui::TextStyle::Body) * 1.45;
+                let approx_y = (target_line.saturating_sub(1) as f32) * row_h;
+                scroll = scroll.vertical_scroll_offset(approx_y);
+                view.pending_scroll_block = None;
+            }
+
+            scroll.show(ui, |ui| {
+                ui.set_max_width(880.0);
+                let full_md = view.render_markdown.as_str();
+                if view.use_single_pass_render || view.blocks.is_empty() {
+                    CommonMarkViewer::new().show(ui, md_cache, full_md);
+                } else {
+                    let pending_block = view.pending_scroll_block.take();
+                    view.pending_scroll_line = None;
+
+                    for (idx, block) in view.blocks.iter().enumerate() {
+                        if let Some((target_idx, align)) = pending_block
+                            && target_idx == idx
+                        {
+                            ui.scroll_to_cursor(Some(align));
+                        }
+
+                        let slice = &full_md[block.byte_range.clone()];
+                        let is_match_block = active_match_line
+                            .is_some_and(|ln| block.start_line <= ln && ln <= block.end_line);
+
+                        if is_match_block {
+                            Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(250, 204, 21, 28))
+                                .corner_radius(6.0)
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(250, 204, 21, 140),
+                                ))
+                                .show(ui, |ui| {
+                                    ui.push_id(idx, |ui| {
+                                        CommonMarkViewer::new().show(ui, md_cache, slice);
+                                    });
+                                });
+                        } else {
+                            ui.push_id(idx, |ui| {
+                                CommonMarkViewer::new().show(ui, md_cache, slice);
+                            });
+                        }
+                    }
+                }
+                let _ = total_lines;
+            });
         }
         ViewMode::SourceReadOnly => {
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let mut readonly_text = view.document.content.as_str();
-                    ui.add_sized(
-                        ui.available_size(),
-                        TextEdit::multiline(&mut readonly_text)
-                            .code_editor()
-                            .desired_width(f32::INFINITY),
-                    );
-                });
+            let mut scroll = ScrollArea::vertical()
+                .id_salt("doc_source_scroll")
+                .auto_shrink([false, false]);
+            if let Some(target_line) = view.pending_scroll_line.take() {
+                let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(16.0);
+                let target_y = (target_line.saturating_sub(2) as f32) * row_h;
+                scroll = scroll.vertical_scroll_offset(target_y);
+                view.pending_scroll_block = None;
+            }
+            scroll.show(ui, |ui| {
+                let mut readonly_text = view.document.content.as_str();
+                ui.add_sized(
+                    ui.available_size(),
+                    TextEdit::multiline(&mut readonly_text)
+                        .code_editor()
+                        .desired_width(f32::INFINITY),
+                );
+            });
         }
         ViewMode::EditInMemory => {
             ui.horizontal_wrapped(|ui| {
@@ -2553,23 +3046,32 @@ fn render_doc_view(
                 );
             });
             ui.add_space(6.0);
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if ui
-                        .add_sized(
-                            ui.available_size(),
-                            TextEdit::multiline(&mut view.document.content)
-                                .code_editor()
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed()
-                    {
-                        view.dirty = true;
-                    }
-                });
+            let mut scroll = ScrollArea::vertical()
+                .id_salt("doc_edit_scroll")
+                .auto_shrink([false, false]);
+            if let Some(target_line) = view.pending_scroll_line.take() {
+                let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(16.0);
+                let target_y = (target_line.saturating_sub(2) as f32) * row_h;
+                scroll = scroll.vertical_scroll_offset(target_y);
+                view.pending_scroll_block = None;
+            }
+            scroll.show(ui, |ui| {
+                if ui
+                    .add_sized(
+                        ui.available_size(),
+                        TextEdit::multiline(&mut view.document.content)
+                            .code_editor()
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    view.dirty = true;
+                    content_edited = true;
+                }
+            });
         }
     }
+    content_edited
 }
 
 impl eframe::App for InkVeilApp {
@@ -2591,11 +3093,36 @@ impl eframe::App for InkVeilApp {
 
         self.handle_dropped_files(&ctx);
 
-        if self.session.is_some() {
+        // Intercept OS window close when active document has unsaved in-memory edits.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_window_close
+            && self.has_unsaved_changes()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if matches!(self.modal, ModalState::None) {
+                self.modal = ModalState::ConfirmUnsaved {
+                    action: PendingAction::CloseWindow,
+                };
+            }
+        }
+
+        if self.session.is_some() && matches!(self.modal, ModalState::None) {
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::L)) {
-                self.lock_and_wipe_memory();
+                self.request_action_with_unsaved_guard(PendingAction::ManualLock, &ctx);
             } else if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
-                self.save_current_document();
+                let _ = self.save_current_document();
+            } else if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::F))
+                && self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.active_view())
+                    .is_some()
+            {
+                self.doc_search_open = true;
+                self.doc_search_focus_req = true;
+                self.refresh_doc_search_matches();
+            } else if self.doc_search_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.clear_search_state();
             }
         }
 

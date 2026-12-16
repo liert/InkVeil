@@ -19,10 +19,10 @@
 use inkveil_core::{InMemoryDocument, KdfParams, encrypt_document, decrypt_document};
 
 fn main() {
-    let doc = InMemoryDocument::new_markdown("机密笔记", "# Hello InkVeil");
+    let doc = InMemoryDocument::new_markdown("加密笔记", "# Hello InkVeil");
     let cipher = encrypt_document(&doc, "my-strong-passphrase", KdfParams::default()).unwrap();
     let plain = decrypt_document(&cipher, "my-strong-passphrase").unwrap();
-    assert_eq!(plain.title, "机密笔记");
+    assert_eq!(plain.title, "加密笔记");
 }
 ```
 

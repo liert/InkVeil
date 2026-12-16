@@ -146,8 +146,9 @@ cargo run --release --bin inkveil -- samples/welcome.inkveil
 ```
 
 **常用快捷键**：
+* `Ctrl + F`：在当前文档内查找关键词（支持 Enter/Shift+Enter 定位跳转与匹配块高亮，关闭或锁定时自动清零搜索词）
 * `Ctrl + S`：使用内存锁页会话密钥立即重新加密保存（全新随机 Nonce，无需重输密码）
-* `Ctrl + L`：立即锁定并 `zeroize` 清零内存中的明文、大纲与会话密钥
+* `Ctrl + L`：立即锁定并 `zeroize` 清零内存中的明文、大纲与会话密钥（存在未保存修改时将提示确认）
 
 > **Windows 关联双击打开**：右键加密文件 →「打开方式」→ 选择 `inkveil.exe` 并勾选始终使用，后续即可直接双击弹窗解锁阅读。
 

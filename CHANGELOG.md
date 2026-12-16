@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Unsaved Edit Protection**: Confirmation modal (`保存并继续 / 丢弃修改并继续 / 取消`) when switching Vault documents, manually locking, opening another file, or closing the window with unsaved in-memory edits (idle & minimize auto-lock still lock immediately for security).
+- **In-Document Search (`Ctrl + F`) & Vault Sidebar Filter**: Case-insensitive Unicode/CJK search bar with match navigation (`Enter` / `Shift+Enter`), line snippets, and block highlighting in rendered view; live title/folder filter in Vault sidebar. All search/filter queries are zeroized on close/lock.
+- **Clickable TOC Jump Navigation**: Clicking any heading in the Table of Contents sidebar jumps directly to that section in rendered, source, and edit views without creating extra plaintext copies in memory.
+
+### Changed
+- Replaced remaining sensitive sample/test wording with neutral labels across test fixtures, default Vault name, and sample Markdown.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

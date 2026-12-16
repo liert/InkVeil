@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// A heading entry extracted in memory for the Table of Contents sidebar.
@@ -5,47 +7,201 @@ use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 pub struct TocItem {
     pub level: u8,
     pub text: String,
+    /// 1-based line number in the Markdown document.
+    pub line: usize,
+    /// Index of the corresponding top-level block in [`MarkdownBlock`] list.
+    pub block_index: usize,
 }
 
-/// Extract headings from Markdown purely in memory using `pulldown-cmark`.
-pub fn extract_toc(markdown: &str) -> Vec<TocItem> {
-    let mut items = Vec::new();
-    let mut current_level: Option<u8> = None;
-    let mut current_text = String::new();
+/// A top-level Markdown block mapped into the OS-locked rendered Markdown buffer.
+#[derive(Debug, Clone)]
+pub struct MarkdownBlock {
+    pub byte_range: Range<usize>,
+    /// 1-based inclusive line range matching both raw and prepared Markdown.
+    pub start_line: usize,
+    pub end_line: usize,
+}
 
-    let parser = Parser::new_ext(markdown, Options::all());
-    for event in parser {
+/// One in-document case-insensitive search match (kept strictly in RAM).
+#[derive(Debug, Clone)]
+pub struct DocSearchMatch {
+    /// 1-based line number where the match occurs.
+    pub line: usize,
+    /// Short preview snippet around the matched text.
+    pub snippet: String,
+}
+
+/// Compute 1-based line number for a byte offset inside `text`.
+fn line_number_at_offset(text: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(text.len());
+    text[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+/// Parse prepared Markdown into top-level blocks and clickable TOC entries.
+/// Every `MarkdownBlock::byte_range` slices directly into `prepared_md` (no extra plaintext copies).
+pub fn parse_markdown_structure(prepared_md: &str) -> (Vec<TocItem>, Vec<MarkdownBlock>) {
+    let mut toc = Vec::new();
+    let mut blocks = Vec::new();
+
+    let mut depth = 0usize;
+    let mut block_start: Option<usize> = None;
+    let mut heading_level: Option<u8> = None;
+    let mut heading_text = String::new();
+    let mut heading_start_byte = 0usize;
+
+    let parser = Parser::new_ext(prepared_md, Options::all()).into_offset_iter();
+    for (event, range) in parser {
         match event {
-            Event::Start(Tag::Heading { level, .. }) => {
-                current_level = Some(match level {
-                    HeadingLevel::H1 => 1,
-                    HeadingLevel::H2 => 2,
-                    HeadingLevel::H3 => 3,
-                    HeadingLevel::H4 => 4,
-                    HeadingLevel::H5 => 5,
-                    HeadingLevel::H6 => 6,
-                });
-                current_text.clear();
+            Event::Start(tag) => {
+                if depth == 0 {
+                    block_start = Some(range.start);
+                }
+                if let Tag::Heading { level, .. } = tag {
+                    heading_level = Some(match level {
+                        HeadingLevel::H1 => 1,
+                        HeadingLevel::H2 => 2,
+                        HeadingLevel::H3 => 3,
+                        HeadingLevel::H4 => 4,
+                        HeadingLevel::H5 => 5,
+                        HeadingLevel::H6 => 6,
+                    });
+                    heading_text.clear();
+                    heading_start_byte = range.start;
+                }
+                depth += 1;
             }
-            Event::Text(text) | Event::Code(text) if current_level.is_some() => {
-                current_text.push_str(&text);
+            Event::Text(text) | Event::Code(text) if heading_level.is_some() => {
+                heading_text.push_str(&text);
             }
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some(level) = current_level.take() {
-                    let trimmed = current_text.trim().to_string();
+            Event::End(tag_end) => {
+                depth = depth.saturating_sub(1);
+                if matches!(tag_end, TagEnd::Heading(_))
+                    && let Some(level) = heading_level.take()
+                {
+                    let trimmed = heading_text.trim().to_string();
                     if !trimmed.is_empty() {
-                        items.push(TocItem {
+                        toc.push(TocItem {
                             level,
                             text: trimmed,
+                            line: line_number_at_offset(prepared_md, heading_start_byte),
+                            block_index: blocks.len(),
+                        });
+                    }
+                    heading_text.clear();
+                }
+                if depth == 0
+                    && let Some(start) = block_start.take()
+                {
+                    let end = range.end.min(prepared_md.len());
+                    if start < end {
+                        let start_line = line_number_at_offset(prepared_md, start);
+                        let end_byte = end.saturating_sub(1).max(start);
+                        let end_line = line_number_at_offset(prepared_md, end_byte);
+                        blocks.push(MarkdownBlock {
+                            byte_range: start..end,
+                            start_line,
+                            end_line,
                         });
                     }
                 }
-                current_text.clear();
+            }
+            Event::Rule if depth == 0 => {
+                let start = range.start.min(prepared_md.len());
+                let end = range.end.min(prepared_md.len());
+                if start < end {
+                    let line = line_number_at_offset(prepared_md, start);
+                    blocks.push(MarkdownBlock {
+                        byte_range: start..end,
+                        start_line: line,
+                        end_line: line,
+                    });
+                }
             }
             _ => {}
         }
     }
-    items
+
+    if blocks.is_empty() && !prepared_md.is_empty() {
+        let total_lines = prepared_md.lines().count().max(1);
+        blocks.push(MarkdownBlock {
+            byte_range: 0..prepared_md.len(),
+            start_line: 1,
+            end_line: total_lines,
+        });
+    }
+
+    (toc, blocks)
+}
+
+/// Detect whether a Markdown document uses reference-style link definitions (`[id]: url`),
+/// in which case single-pass rendering preserves cross-block link resolution.
+pub fn has_reference_link_definitions(markdown: &str) -> bool {
+    markdown.lines().any(|line| {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix('[')
+            && let Some(close) = rest.find("]:")
+        {
+            return close > 0 && !rest[..close].contains('[');
+        }
+        false
+    })
+}
+
+/// Case-insensitive in-memory search across document lines (supports Unicode & CJK).
+pub fn find_document_matches(content: &str, query: &str) -> Vec<DocSearchMatch> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let needle = q.to_lowercase();
+    let mut matches = Vec::new();
+
+    for (idx, line) in content.lines().enumerate() {
+        let lower = line.to_lowercase();
+        let mut search_from = 0usize;
+        while let Some(pos) = lower[search_from..].find(&needle) {
+            let abs_pos = search_from + pos;
+            let snippet = build_match_snippet(line, &lower, abs_pos, needle.len());
+            matches.push(DocSearchMatch {
+                line: idx + 1,
+                snippet,
+            });
+            search_from = abs_pos + needle.len().max(1);
+            if matches.len() >= 1000 {
+                return matches;
+            }
+        }
+    }
+
+    matches
+}
+
+fn build_match_snippet(
+    orig_line: &str,
+    lower_line: &str,
+    match_start: usize,
+    match_len: usize,
+) -> String {
+    // Map character count from lowercased line safely back to original line chars.
+    let prefix_chars = lower_line[..match_start].chars().count();
+    let match_chars = lower_line[match_start..match_start + match_len]
+        .chars()
+        .count();
+    let orig_chars: Vec<char> = orig_line.chars().collect();
+
+    let start_ch = prefix_chars.saturating_sub(14);
+    let end_ch = (prefix_chars + match_chars + 22).min(orig_chars.len());
+    let mut out = String::new();
+    if start_ch > 0 {
+        out.push('…');
+    }
+    for &c in &orig_chars[start_ch..end_ch] {
+        out.push(c);
+    }
+    if end_ch < orig_chars.len() {
+        out.push('…');
+    }
+    out.trim().to_string()
 }
 
 fn is_separator_or_punct(ch: char) -> bool {
@@ -276,6 +432,26 @@ mod tests {
             }
         }
         s
+    }
+
+    #[test]
+    fn parses_blocks_toc_lines_and_finds_unicode_matches() {
+        let md = "# 第一章\n\n这是第一段内容，包含 InkVeil 关键词。\n\n## 第二节\n\n```rust\nlet x = 1;\n```\n\n另一段也有 inkveil 出现。\n";
+        let prepared = prepare_markdown_for_render(md);
+        let (toc, blocks) = parse_markdown_structure(&prepared);
+        assert_eq!(toc.len(), 2);
+        assert_eq!(toc[0].text, "第一章");
+        assert_eq!(toc[0].line, 1);
+        assert_eq!(toc[1].text, "第二节");
+        assert_eq!(toc[1].line, 5);
+        assert!(blocks.len() >= 5);
+        assert!(prepared[blocks[toc[1].block_index].byte_range.clone()].contains("第二节"));
+
+        let matches = find_document_matches(md, "INKVEIL");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].line, 3);
+        assert_eq!(matches[1].line, 11);
+        assert!(matches[0].snippet.contains("InkVeil"));
     }
 
     #[test]
