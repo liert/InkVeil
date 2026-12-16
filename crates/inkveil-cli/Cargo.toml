@@ -1,0 +1,16 @@
+[package]
+name = "inkveil-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line utility for encrypting and inspecting InkVeil containers"
+
+[[bin]]
+name = "inkveil-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+inkveil-core = { path = "../inkveil-core" }
+rpassword.workspace = true
+zeroize.workspace = true

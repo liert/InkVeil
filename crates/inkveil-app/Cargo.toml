@@ -1,0 +1,24 @@
+[package]
+name = "inkveil-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform encrypted Markdown viewer (Windows & Linux) with in-memory-only decryption"
+
+[[bin]]
+name = "inkveil"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+egui_commonmark.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+inkveil-core = { path = "../inkveil-core" }
+pulldown-cmark.workspace = true
+raw-window-handle = "0.6"
+rfd.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

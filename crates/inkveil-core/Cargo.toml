@@ -1,0 +1,22 @@
+[package]
+name = "inkveil-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core encryption container and memory-safe document model for InkVeil"
+
+[dependencies]
+argon2.workspace = true
+blake2.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Memory", "Win32_System_Diagnostics_Debug"] }

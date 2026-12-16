@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/inkveil-core",
+    "crates/inkveil-cli",
+    "crates/inkveil-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["InkVeil Contributors"]
+description = "Encrypted Markdown viewer with in-memory-only decryption (zero plaintext on disk)"
+
+[workspace.dependencies]
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+blake2 = { version = "0.11.0", default-features = false }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+getrandom = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+zeroize = { version = "1.9", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
+rpassword = "7.4"
+# Note: `accesskit` is intentionally DISABLED so OS accessibility APIs
+# (Windows UI Automation / Linux AT-SPI) cannot scrape rendered plaintext from the window.
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
+egui = "0.38.1"
+egui_commonmark = { version = "0.27.0", default-features = false, features = ["pulldown_cmark", "regex", "better_syntax_highlighting"] }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
+pulldown-cmark = "0.13"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
